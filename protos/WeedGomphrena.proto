@@ -1,7 +1,7 @@
 #VRML_SIM R2025a utf8
 # Gomphrena celosioides : rosette prostrée vert moyen (~16 cm, h ~3 cm).
 # Adventice préhensible : nom « weed… » (reconnu par agribot_controller), petit cylindre de
-# collision (r 0.05 m, h 0.03 m) désactivable via « collision », Physics optionnelle (NULL = statique,
+# tige Ø 4,0 × 20 mm (saisissable à 15 mm), collision = tige désactivable via « collision », Physics optionnelle (NULL = statique,
 # déplacée par le superviseur lors de la saisie).
 PROTO WeedGomphrena [
   field SFVec3f    translation 0 0 0
@@ -16,6 +16,8 @@ PROTO WeedGomphrena [
     rotation IS rotation
     name IS name
     children [
+    # Tige saisisable, axe vertical sur l'origine du PROTO.
+    Pose { translation 0 0 0.0100 children [ Shape { appearance PBRAppearance { baseColor 0.40 0.32 0.16 roughness 0.75 metalness 0.0 } geometry Cylinder { height 0.02 radius 0.002 } } ] }
 Pose { translation 0 0 0.005 rotation 0 0 1 0.000 children [ Pose { translation 0.040 0 0.006 rotation 0 1 0 -0.150 children [ Shape { appearance PBRAppearance { baseColor 0.36 0.62 0.24 roughness 0.6 metalness 0.0 } geometry Box { size 0.080 0.022 0.003 } } ] } ] }
 Pose { translation 0 0 0.005 rotation 0 0 1 0.698 children [ Pose { translation 0.040 0 0.006 rotation 0 1 0 -0.150 children [ Shape { appearance PBRAppearance { baseColor 0.36 0.62 0.24 roughness 0.6 metalness 0.0 } geometry Box { size 0.080 0.022 0.003 } } ] } ] }
 Pose { translation 0 0 0.005 rotation 0 0 1 1.396 children [ Pose { translation 0.040 0 0.006 rotation 0 1 0 -0.150 children [ Shape { appearance PBRAppearance { baseColor 0.36 0.62 0.24 roughness 0.6 metalness 0.0 } geometry Box { size 0.080 0.022 0.003 } } ] } ] }
@@ -32,7 +34,7 @@ Pose { translation 0 0 0.01 rotation 0 0 1 4.070 children [ Pose { translation 0
 Pose { translation 0 0 0.01 rotation 0 0 1 5.327 children [ Pose { translation 0.022 0 0.012 rotation 0 1 0 -0.500 children [ Shape { appearance PBRAppearance { baseColor 0.44 0.70 0.30 roughness 0.6 metalness 0.0 } geometry Box { size 0.050 0.018 0.003 } } ] } ] }
     ]
     %< if (fields.collision.value) { >%
-    boundingObject Pose { translation 0 0 0.0150 children [ Cylinder { height 0.03 radius 0.05 } ] }
+    boundingObject Group { children [ Pose { translation 0 0 0.0100 children [ Cylinder { height 0.02 radius 0.002 } ] } Pose { translation 0 0 0.004 children [ Cylinder { height 0.008 radius 0.012 } ] } ] }
     %< } >%
     physics IS physics
   }

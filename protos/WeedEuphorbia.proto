@@ -1,7 +1,7 @@
 #VRML_SIM R2025a utf8
 # Euphorbia prostrata : tapis ras de fines tiges (h ~1 cm).
 # Adventice préhensible : nom « weed… » (reconnu par agribot_controller), petit cylindre de
-# collision (r 0.05 m, h 0.015 m) désactivable via « collision », Physics optionnelle (NULL = statique,
+# tige Ø 3,0 × 20 mm (modèle un peu relevé, saisie à 15 mm), collision = tige désactivable via « collision », Physics optionnelle (NULL = statique,
 # déplacée par le superviseur lors de la saisie).
 PROTO WeedEuphorbia [
   field SFVec3f    translation 0 0 0
@@ -16,6 +16,8 @@ PROTO WeedEuphorbia [
     rotation IS rotation
     name IS name
     children [
+    # Tige saisisable, axe vertical sur l'origine du PROTO.
+    Pose { translation 0 0 0.0100 children [ Shape { appearance PBRAppearance { baseColor 0.40 0.32 0.16 roughness 0.75 metalness 0.0 } geometry Cylinder { height 0.02 radius 0.0015 } } ] }
 Pose { translation 0 0 0.005 rotation 0 0 1 0.000 children [ Pose { translation 0.045 0 0.002 rotation 0 1 0 -0.050 children [ Shape { appearance PBRAppearance { baseColor 0.30 0.52 0.22 roughness 0.6 metalness 0.0 } geometry Box { size 0.090 0.012 0.003 } } ] } ] }
 Pose { translation 0 0 0.005 rotation 0 0 1 0.524 children [ Pose { translation 0.045 0 0.002 rotation 0 1 0 -0.050 children [ Shape { appearance PBRAppearance { baseColor 0.30 0.52 0.22 roughness 0.6 metalness 0.0 } geometry Box { size 0.090 0.012 0.003 } } ] } ] }
 Pose { translation 0 0 0.005 rotation 0 0 1 1.047 children [ Pose { translation 0.045 0 0.002 rotation 0 1 0 -0.050 children [ Shape { appearance PBRAppearance { baseColor 0.30 0.52 0.22 roughness 0.6 metalness 0.0 } geometry Box { size 0.090 0.012 0.003 } } ] } ] }
@@ -38,7 +40,7 @@ Pose { translation 0 0 0.008 rotation 0 0 1 4.912 children [ Pose { translation 
 Pose { translation 0 0 0.008 rotation 0 0 1 5.698 children [ Pose { translation 0.030 0 0.003 rotation 0 1 0 -0.100 children [ Shape { appearance PBRAppearance { baseColor 0.36 0.56 0.24 roughness 0.6 metalness 0.0 } geometry Box { size 0.060 0.010 0.003 } } ] } ] }
     ]
     %< if (fields.collision.value) { >%
-    boundingObject Pose { translation 0 0 0.0075 children [ Cylinder { height 0.015 radius 0.05 } ] }
+    boundingObject Group { children [ Pose { translation 0 0 0.0100 children [ Cylinder { height 0.02 radius 0.0015 } ] } Pose { translation 0 0 0.004 children [ Cylinder { height 0.008 radius 0.012 } ] } ] }
     %< } >%
     physics IS physics
   }

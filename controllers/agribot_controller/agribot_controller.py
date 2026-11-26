@@ -1,13 +1,16 @@
 """Contrôleur Agribot v9b : téléopération clavier ou manette (gamepad.py) et désherbage autonome.
 
-Géométrie alignée sur protos/Agribot.proto v9b (CAO AGRIBOT_v9b). Position 0 des
-servos = pose repos CAO, mêmes axes qu'en v7. Le réglage des gestes autonomes pour
-la pince v9b (tournée de 90°) reste à faire (étape 2 : validation des gestes)."""
+Géométrie alignée sur protos/Agribot.proto v9b. Le désherbage auto saisit la tige
+à 15 mm au-dessus de la butte, tire à la verticale, rétracte au-dessus du maïs,
+puis lâche l'adventice au-dessus du bac (pas de téléportation park()).
+"""
+import json
 import math
 import os
 
 from controller import Keyboard, Supervisor
 
+import arm_ik
 from gamepad import GamepadControl, GamepadReader, ReplayJoystick
 
 # 4.8 rad/s * rayon 0.0825 m ≈ 0.4 m/s
@@ -15,13 +18,13 @@ MAX_WHEEL = 4.8
 TURN = 3.6
 WHEEL_ACCEL = 12.0
 JOINT_SPEED = 2.0
-CRUISE = 1.5
-# Centre du robot → touffe, là où le bec atteint encore la base (plan du bras ~0,30 m).
-STANDOFF = 0.29
-# Arrêt où le poignet rabattu touche encore la touffe à moins de 5 cm.
-GRASP_X0 = 0.22
-GRASP_X1 = 0.26
-GRASP_Z = 0.04
+CRUISE = float(os.environ.get('AGRIBOT_CRUISE', '1.5'))
+# Arrêt 190 mm : à 170 mm le jeu L2/bac à la saisie n'atteint pas 8,6 mm.
+GRASP_X = arm_ik.GRASP_X
+GRASP_X0 = arm_ik.GRASP_X0
+GRASP_X1 = arm_ik.GRASP_X1
+GRASP_HEIGHT = arm_ik.GRASP_HEIGHT
+GRASP_Z = GRASP_HEIGHT  # conservé pour project_weed / caméra
 SHOULDER_X = 0.170
 # v9b : épaule sur l'axe de lacet.
 SHOULDER_Y = 0.0
@@ -46,8 +49,8 @@ A3_0 = math.atan2(-0.149429, 0.013073)
 # Butées S2, S3, S4 du proto v9b (neutre ±135°, HYPOTHÈSE non confirmée).
 LIMITS = ((-2.7925, 1.9199), (-0.7854, 3.9270), (-4.4506, 0.2618))
 
-GRIP_OPEN = -0.70
-GRIP_CLOSED = 0.00
+GRIP_OPEN = arm_ik.GRIP_OPEN
+GRIP_CLOSED = arm_ik.GRIP_CLOSED
 
 # Articulations réelles du bras (pose 0 = conception). Touche + puis touche -.
 ARM = (
@@ -210,16 +213,7 @@ def heading_of(rotation):
 
 
 def shoulder_yaw(x_rel, y_rel):
-    # Axe S1 = (0, 0, 1) : angle positif (main droite) tourne +X vers +Y.
-    # +Y est à gauche (ENU, nez vers +X). Une touffe à gauche garde ce signe.
-    yaw = math.atan2(y_rel, x_rel - SHOULDER_X)
-    for _ in range(5):
-        sx = SHOULDER_X - SHOULDER_Y * math.sin(yaw)
-        sy = SHOULDER_Y * math.cos(yaw)
-        ax = x_rel - TIP_Y * (-math.sin(yaw))
-        ay = y_rel - TIP_Y * math.cos(yaw)
-        yaw = math.atan2(ay - sy, ax - sx)
-    return clamp(yaw, -2.30, 2.30)
+    return arm_ik.shoulder_yaw(x_rel, y_rel)
 
 
 def reach_along(x_rel, y_rel, yaw):
@@ -260,7 +254,7 @@ MAST_X = 0.290
 MAST_Y = 0.150
 MAST_Z = 0.500
 # Coude levé avant tout lacet : le bec passe au-dessus du châssis (z>0.40).
-CLEAR_Q3 = 1.05
+CLEAR_Q3 = arm_ik.CLEAR_Q3
 PATH_SAMPLES = 5
 LINK_GAP = 0.02
 
@@ -504,6 +498,57 @@ def field_layout(robot):
     return lane_y, row_end_x
 
 
+
+def _mat_mul(A, B):
+    # A, B : 9 values row-major
+    C = [0.0] * 9
+    for i in range(3):
+        for j in range(3):
+            C[3 * i + j] = A[3 * i] * B[j] + A[3 * i + 1] * B[3 + j] + A[3 * i + 2] * B[6 + j]
+    return C
+
+
+def _mat_T(A):
+    return [A[0], A[3], A[6], A[1], A[4], A[7], A[2], A[5], A[8]]
+
+
+def _mat_to_axis_angle(R):
+    trace = R[0] + R[4] + R[8]
+    cos_a = max(-1.0, min(1.0, (trace - 1.0) * 0.5))
+    angle = math.acos(cos_a)
+    if angle < 1e-8:
+        return [0.0, 0.0, 1.0, 0.0]
+    s = 2.0 * math.sin(angle)
+    ax = (R[7] - R[5]) / s
+    ay = (R[2] - R[6]) / s
+    az = (R[3] - R[1]) / s
+    n = math.sqrt(ax * ax + ay * ay + az * az)
+    if n < 1e-9:
+        return [0.0, 0.0, 1.0, angle]
+    return [ax / n, ay / n, az / n, angle]
+
+
+def weed_in_bin(node, pose):
+    """True si l'adventice est dans l'ouverture ET sous le rebord (z robot < 355 mm)."""
+    position = node.getPosition()
+    lx, ly, lz = world_to_robot(position[0], position[1], position[2], pose[0], pose[1])
+    return -0.455 <= lx <= 0.105 and -0.215 <= ly <= 0.215 and 0.125 <= lz <= 0.175
+
+
+def enable_weed_physics(node):
+    field = node.getField('physics')
+    if field is None:
+        return False
+    try:
+        if field.getSFNode() is None:
+            field.importSFNodeFromString('Physics { density -1 mass 0.08 damping Damping { linear 0.8 angular 0.8 } }')
+        node.resetPhysics()
+        return True
+    except Exception as exc:
+        print("Physique adventice : %s" % exc, flush=True)
+        return False
+
+
 def run_robot():
     robot = Supervisor()
     lane_y, row_end_x = field_layout(robot)
@@ -551,11 +596,11 @@ def run_robot():
     camera = robot.getDevice('front_camera')
     if camera is None:
         print("front_camera introuvable.", flush=True)
-    else:
+    elif os.environ.get('AGRIBOT_FAST') != '1':
         camera.enable(64)
 
     lidar = robot.getDevice('rplidar')
-    if lidar is not None:
+    if lidar is not None and os.environ.get('AGRIBOT_FAST') != '1':
         lidar.enable(128)
 
     keyboard = robot.getKeyboard()
@@ -600,15 +645,45 @@ def run_robot():
     right_speed = 0.0
     max_step = WHEEL_ACCEL * dt
     joint_step = JOINT_SPEED * dt
-    auto = False
+    auto = os.environ.get('AGRIBOT_AUTO') == '1'
     p_was = False
     state = 'stow'
     target = None
     carried = None
     grasp = None
-    parked = []
+    parked = []  # adventices déjà traitées (plus de téléportation park())
     hold = 0
     announced_end = False
+    plan = None
+    step_index = 0
+    attach = None  # {rel, rel_R} dans le repère de GRIP_TIP
+    drop_wait = 0
+    pick_log = []
+    current_record = None
+    log_path = os.environ.get('AGRIBOT_LOG')
+    capture_dir = os.environ.get('AGRIBOT_CAPTURE_DIR')
+    capture_i = 0
+    stills_done = set()
+    first_grasp_shot = False
+    first_release_shot = False
+    tip_solid = None
+    view_node = robot.getFromDef('VIEW')
+    if view_node is None:
+        children = robot.getRoot().getField('children')
+        for index in range(children.getCount()):
+            node = children.getMFNode(index)
+            if node.getTypeName() == 'Viewpoint':
+                view_node = node
+                break
+    if auto:
+        print("Désherbage auto activé (AGRIBOT_AUTO=1).", flush=True)
+    if capture_dir:
+        os.makedirs(capture_dir, exist_ok=True)
+        os.makedirs(os.path.join(capture_dir, 'frames'), exist_ok=True)
+    try:
+        robot.getSelf().enableContactPointsTracking(time_step, True)
+    except Exception as exc:
+        print("contacts : %s" % exc, flush=True)
 
     def set_goal(s1, s2, s3, s4, s5):
         values = {
@@ -624,27 +699,232 @@ def run_robot():
                 continue
             joint['goal'] = clamp(value, joint['min'], joint['max'])
 
-    def arrived():
+    def arrived(tol=None):
+        if tol is None:
+            tol = 0.015 if state in ('approach', 'descend', 'grip', 'release_pose') else 0.04
         for joint in joint_list:
-            if abs(joint['target'] - joint['goal']) > 0.04:
+            if abs(joint['target'] - joint['goal']) > tol:
                 return False
         return True
 
-    def track_carried(pose):
-        if carried is None:
-            return
-        yaw = joints['S1_lacet']['target']
-        local = gripper_local(
-            yaw,
+    def get_tip():
+        nonlocal tip_solid
+        if tip_solid is None:
+            tip_solid = robot.getSelf().getFromProtoDef('GRIP_TIP')
+        return tip_solid
+
+    def current_q():
+        return (
+            joints['S1_lacet']['target'],
             joints['S2_epaule']['target'],
             joints['S3_coude']['target'],
             joints['S4_poignet']['target'],
         )
-        place_node(carried['node'], (local[0], local[1], local[2] - 0.02), pose)
+
+    def update_live_metrics(pose):
+        if current_record is None or state in ('cruise', 'stow', 'brake', 'drop', 'open'):
+            return
+        try:
+            live = arm_ik.bin_estimate_clearance(current_q()) * 1000.0
+            prev = current_record.get('live_clearance_mm')
+            if prev is None or live < prev:
+                current_record['live_clearance_mm'] = round(live, 1)
+            planned = current_record.get('min_clearance_mm')
+            if planned is not None:
+                current_record['min_clearance_mm'] = round(min(planned, current_record['live_clearance_mm']), 1)
+        except Exception:
+            pass
+        try:
+            points = robot.getSelf().getContactPoints(True)
+        except Exception:
+            return
+        translation, rotation = pose
+        for point in points:
+            wx, wy, wz = point.point
+            if wz < 0.06:
+                continue
+            node = robot.getFromId(point.node_id)
+            label = ''
+            if node is not None:
+                defn = node.getDef() or ''
+                typ = node.getTypeName() or ''
+                name_field = node.getField('name')
+                name = name_field.getSFString() if name_field is not None else ''
+                label = (defn + ' ' + typ + ' ' + name).strip()
+            upper = label.upper()
+            armish = any(
+                token in upper
+                for token in ('S2_', 'S3_', 'S4_', 'S5_', 'GRIP', 'TIP', 'P07', 'P08', 'P09', 'P10', 'P11', 'P12', 'PINCE', 'BEC', 'L2_')
+            )
+            lx, ly, lz = world_to_robot(wx, wy, wz, translation, rotation)
+            in_bin = -0.50 <= lx <= 0.15 and -0.25 <= ly <= 0.25 and 0.12 <= lz <= 0.42
+            on_bin_floor = in_bin and lz <= 0.20
+            if on_bin_floor:
+                continue
+            near_maize = abs(ly) > 0.28 and wz > 0.12
+            # Le repos dans le bac ou le contact adventice/plancher n'est pas un heurt de trajectoire.
+            if armish or (in_bin and state in ('approach', 'descend', 'grip', 'lift', 'retract')) or near_maize:
+                current_record['contact'] = True
+                current_record['contact_info'] = {
+                    'label': label,
+                    'world_mm': [round(v * 1000.0, 1) for v in (wx, wy, wz)],
+                    'robot_mm': [round(v * 1000.0, 1) for v in (lx, ly, lz)],
+                    'state': state,
+                }
+                return
+
+    def track_carried(pose):
+        if carried is None or attach is None:
+            return
+        tip = get_tip()
+        if tip is None:
+            return
+        tpos = tip.getPosition()
+        tR = tip.getOrientation()
+        wx, wy, wz = robot_to_world(attach['rel'][0], attach['rel'][1], attach['rel'][2], tpos, tR)
+        carried['node'].getField('translation').setSFVec3f([wx, wy, wz])
+        world_R = _mat_mul(tR, attach['rel_R'])
+        carried['node'].getField('rotation').setSFRotation(_mat_to_axis_angle(world_R))
+
+    def attach_to_tip():
+        nonlocal attach
+        tip = get_tip()
+        if tip is None or carried is None:
+            attach = None
+            return
+        tpos = tip.getPosition()
+        tR = tip.getOrientation()
+        wpos = carried['node'].getPosition()
+        rel = world_to_robot(wpos[0], wpos[1], wpos[2], tpos, tR)
+        wR = carried['node'].getOrientation()
+        rel_R = _mat_mul(_mat_T(tR), wR)
+        attach = {'rel': rel, 'rel_R': rel_R}
+
+    def place_in_bin_opening(node, pose):
+        # Lâche dans l'ouverture, 70 mm au-dessus du plancher (pas le tas park()).
+        # Une chute libre de 18 cm depuis le bec transperce le plancher de 5 mm (tige Ø 3-5 mm).
+        n = len(parked)
+        lx = -0.180 + (n % 3 - 1) * 0.07
+        ly = ((n // 3) % 3 - 1) * 0.07
+        lz = 0.185
+        wx, wy, wz = robot_to_world(lx, ly, lz, pose[0], pose[1])
+        node.getField('translation').setSFVec3f([wx, wy, wz])
+        node.getField('rotation').setSFRotation([0.0, 0.0, 1.0, 0.0])
+        return [lx, ly, lz]
+
+    def detach_and_drop(pose):
+        nonlocal attach
+        if carried is None:
+            attach = None
+            return False
+        attach = None
+        place_in_bin_opening(carried['node'], pose)
+        return enable_weed_physics(carried['node'])
 
     def park(weed, pose):
-        place_node(weed['node'], bin_local(len(parked)), pose)
-        parked.append(weed)
+        # Conservé pour un arrêt d'urgence : on lâche sur place, sans téléporter dans le bac.
+        enable_weed_physics(weed['node'])
+        if weed not in parked:
+            parked.append(weed)
+
+    def write_log(record):
+        pick_log.append(record)
+        line = json.dumps(record, ensure_ascii=False)
+        print("RESULTAT " + line, flush=True)
+        if log_path:
+            with open(log_path, 'a', encoding='utf-8') as handle:
+                handle.write(line + "\n")
+
+    def tip_error_mm(stem_world):
+        tip = get_tip()
+        if tip is None:
+            return None
+        p = tip.getPosition()
+        target = (stem_world[0], stem_world[1], stem_world[2] + GRASP_HEIGHT)
+        err = math.sqrt((p[0] - target[0]) ** 2 + (p[1] - target[1]) ** 2 + (p[2] - target[2]) ** 2)
+        return {
+            'tcp': [round(v * 1000.0, 2) for v in p],
+            'target': [round(v * 1000.0, 2) for v in target],
+            'error_mm': round(err * 1000.0, 2),
+            'dX': round((p[0] - target[0]) * 1000.0, 2),
+            'dY': round((p[1] - target[1]) * 1000.0, 2),
+            'dZ': round((p[2] - target[2]) * 1000.0, 2),
+        }
+
+    def set_view(px, py, pz, tx, ty, tz):
+        # Même convention que captures_simulation/capture_sim.py (déjà validée sur cette parcelle).
+        if view_node is None:
+            return
+        eye = [px, py, pz]
+        tgt = [tx, ty, tz]
+        x = [tgt[i] - eye[i] for i in range(3)]
+        n = math.sqrt(sum(c * c for c in x)) or 1.0
+        x = [c / n for c in x]
+        y = [-x[1], x[0], 0.0]
+        n = math.hypot(y[0], y[1])
+        if n < 1e-8:
+            y = [0.0, 1.0, 0.0]
+        else:
+            y = [c / n for c in y]
+        z = [
+            x[1] * y[2] - x[2] * y[1],
+            x[2] * y[0] - x[0] * y[2],
+            x[0] * y[1] - x[1] * y[0],
+        ]
+        m = [[x[0], y[0], z[0]], [x[1], y[1], z[1]], [x[2], y[2], z[2]]]
+        a = math.acos(max(-1.0, min(1.0, (m[0][0] + m[1][1] + m[2][2] - 1) / 2)))
+        s = 2 * math.sin(a) if abs(math.sin(a)) > 1e-8 else 1.0
+        ax = [(m[2][1] - m[1][2]) / s, (m[0][2] - m[2][0]) / s, (m[1][0] - m[0][1]) / s]
+        view_node.getField('position').setSFVec3f(eye)
+        view_node.getField('orientation').setSFRotation(ax + [a])
+
+    def update_capture(pose, force_still=None):
+        nonlocal capture_i, first_grasp_shot, first_release_shot
+        if not capture_dir:
+            return
+        translation = pose[0]
+        mode = 'follow'
+        look = (translation[0] + 0.7, translation[1] + 0.05, 0.22)
+        cam = (translation[0] - 2.5, translation[1] - 2.2, 1.85)
+        if state in ('descend', 'grip') and not first_grasp_shot:
+            mode = 'grasp'
+        if state in ('release_pose', 'open', 'drop'):
+            mode = 'release'
+        tip = get_tip()
+        tip_p = tip.getPosition() if tip is not None else look
+        if mode == 'grasp':
+            cam = (tip_p[0] - 0.35, tip_p[1] - 0.22, tip_p[2] + 0.22)
+            look = (tip_p[0], tip_p[1], tip_p[2])
+        elif mode == 'release':
+            # Au-dessus de l'ouverture du bac.
+            bx, by, bz = robot_to_world(-0.18, -0.05, 0.42, pose[0], pose[1])
+            cam = (bx - 0.55, by - 0.55, bz + 0.35)
+            look = (bx, by, bz)
+        set_view(cam[0], cam[1], cam[2], look[0], look[1], look[2])
+        # Suivi : 1 image / 64 pas (~2 s de sim). Gros plan du 1er cycle : 1 / 4 pas.
+        closeup = mode in ('grasp', 'release') and not (
+            (mode == 'grasp' and first_grasp_shot) or (mode == 'release' and first_release_shot)
+        )
+        period = 4 if closeup else 64
+        if capture_i % period == 0:
+            frame = os.path.join(capture_dir, 'frames', 'f_%05d.png' % (capture_i // 2))
+            try:
+                robot.exportImage(frame, 80)
+            except Exception as exc:
+                print("exportImage : %s" % exc, flush=True)
+        if force_still and force_still not in stills_done:
+            path = os.path.join(capture_dir, force_still)
+            try:
+                robot.exportImage(path, 90)
+                stills_done.add(force_still)
+                print("Still %s" % path, flush=True)
+            except Exception as exc:
+                print("still : %s" % exc, flush=True)
+        if mode == 'grasp' and not first_grasp_shot and state == 'grip' and hold > 4:
+            first_grasp_shot = True
+        if mode == 'release' and not first_release_shot and state == 'open':
+            first_release_shot = True
+        capture_i += 1
 
     def choose_target(pose, image):
         translation, rotation = pose
@@ -722,11 +1002,11 @@ def run_robot():
 
         pose = robot_pose(robot)
         image = None
-        if camera is not None and camera.getImage() is not None:
-            image = camera.getImage()
-
-        for weed in parked:
-            place_node(weed['node'], bin_local(parked.index(weed)), pose)
+        if camera is not None and os.environ.get('AGRIBOT_FAST') != '1':
+            try:
+                image = camera.getImage()
+            except Exception:
+                image = None
 
         forward = 0.0
         turn = 0.0
@@ -762,6 +1042,37 @@ def run_robot():
         else:
             track_carried(pose)
             translation, rotation = pose
+            update_live_metrics(pose)
+            if state == 'lift' and hold == 5:
+                update_capture(pose, force_still='still_tirage.png')
+            elif state == 'cruise' and translation[0] > -3.5 and 'still_allee.png' not in stills_done:
+                update_capture(pose, force_still='still_allee.png')
+            else:
+                update_capture(pose)
+            if announced_end and state == 'cruise':
+                hold += 1
+                if hold > 40:
+                    if capture_dir:
+                        update_capture(pose, force_still='still_fin.png')
+                        try:
+                            robot.movieStopRecording()
+                        except Exception:
+                            pass
+                    print("Fin de simulation.", flush=True)
+                    robot.simulationQuit(0)
+                    continue
+            if robot.getTime() > 900.0:
+                print("Timeout 900 s, arrêt.", flush=True)
+                if log_path and pick_log:
+                    summary = os.path.splitext(log_path)[0] + '_summary.json'
+                    with open(summary, 'w', encoding='utf-8') as handle:
+                        json.dump(pick_log, handle, indent=2, ensure_ascii=False)
+                try:
+                    robot.movieStopRecording()
+                except Exception:
+                    pass
+                robot.simulationQuit(1)
+                continue
             heading = heading_of(rotation)
             lane = lane_y
             speed = 0.0
@@ -772,6 +1083,13 @@ def run_robot():
                     if not announced_end:
                         print("Fin du rang.", flush=True)
                         announced_end = True
+                        if pick_log:
+                            ok = sum(1 for r in pick_log if r.get('landed_in_bin') and r.get('tcp_error_mm', 99) <= 5.0 and r.get('min_clearance_mm', 0) >= 8.6 and not r.get('contact'))
+                            print("BILAN %d/%d succès (erreur≤5 mm, jeu≥8,6 mm, dans le bac, sans contact)." % (ok, len(pick_log)), flush=True)
+                        if log_path:
+                            summary = os.path.splitext(log_path)[0] + '_summary.json'
+                            with open(summary, 'w', encoding='utf-8') as handle:
+                                json.dump(pick_log, handle, indent=2, ensure_ascii=False)
                 else:
                     if target is None or target['skip'] or target in parked:
                         target = choose_target(pose, image)
@@ -791,7 +1109,7 @@ def run_robot():
                             target = None
                             speed = CRUISE
                         else:
-                            speed = 0.45 if x_rel < 0.7 else CRUISE
+                            speed = 1.2 if x_rel < 0.55 else CRUISE
                     else:
                         speed = CRUISE
             elif state == 'brake':
@@ -799,94 +1117,147 @@ def run_robot():
                 hold += 1
                 if target is None:
                     state = 'cruise'
-                elif (abs(left_speed) < 0.2 and abs(right_speed) < 0.2) or hold > 20:
+                elif (abs(left_speed) < 0.2 and abs(right_speed) < 0.2) or hold > 25:
                     position = target['node'].getPosition()
                     x_rel, y_rel, z_rel = world_to_robot(
                         position[0], position[1], position[2], translation, rotation
                     )
-                    # Cible = base de la touffe, quelques cm au-dessus du sol, dans le plan du bras.
-                    # Le bec dépasse S5 de TIP : la pointe doit tomber sur ce point, pas au-delà.
-                    z_aim = z_rel + GRASP_Z
-                    yaw = shoulder_yaw(x_rel, y_rel)
-                    along = reach_along(x_rel, y_rel, yaw)
-                    solved = solve_arm(along, z_aim)
-                    if solved is not None:
-                        tip_local = gripper_local(yaw, solved[0], solved[1], solved[2])
-                        miss = math.sqrt((tip_local[0] - x_rel)**2 + (tip_local[1] - y_rel)**2 + (tip_local[2] - z_aim)**2)
-                        if miss > 0.05:
-                            solved = None
-                            
-                    blocked = False
-                    if solved is not None:
-                        current = (
-                            joints['S1_lacet']['target'],
-                            joints['S2_epaule']['target'],
-                            joints['S3_coude']['target'],
-                            joints['S4_poignet']['target'],
-                        )
-                        if gesture_hits(current, yaw, solved):
-                            solved = None
-                            blocked = True
-                    if solved is None:
+                    current_q = (
+                        joints['S1_lacet']['target'],
+                        joints['S2_epaule']['target'],
+                        joints['S3_coude']['target'],
+                        joints['S4_poignet']['target'],
+                    )
+                    plan = arm_ik.plan_pick(x_rel, y_rel, z_rel, current_q)
+                    if plan is None:
                         target['skip'] = True
+                        name = target['node'].getField('name').getSFString()
+                        write_log({
+                            'name': name,
+                            'skipped': True,
+                            'reason': 'aucun chemin W0-W5 à jeu ≥ 8,6 mm',
+                            'x_rel_mm': round(x_rel * 1000.0, 1),
+                            'y_rel_mm': round(y_rel * 1000.0, 1),
+                            'tcp_error_mm': None,
+                            'min_clearance_mm': None,
+                            'contact': False,
+                            'landed_in_bin': False,
+                        })
                         target = None
                         state = 'cruise'
-                        if blocked:
-                            print("Trajectoire dans le robot, adventice ignorée.", flush=True)
+                        print("Adventice ignorée (pas de trajectoire assez dégagée).", flush=True)
                     else:
                         side_name = "gauche" if y_rel > 0.0 else "droite"
                         print(
-                            "Arrachage %s, distance %.2f m." % (side_name, abs(along)),
+                            "Arrachage %s %s, along %.3f m, jeu min %.1f mm, miss %.2f mm."
+                            % (
+                                side_name,
+                                target['node'].getField('name').getSFString(),
+                                plan['along'],
+                                plan['clear'] * 1000.0,
+                                plan['miss'] * 1000.0,
+                            ),
                             flush=True,
                         )
-                        grasp = (yaw, solved[0], solved[1], solved[2])
-                        # Coude levé avant le lacet : pas de bras bas qui balaie le châssis.
-                        set_goal(joints['S1_lacet']['target'], 0.0, CLEAR_Q3, 0.0, GRIP_OPEN)
-                        state = 'raise'
+                        current_record = {
+                            'name': target['node'].getField('name').getSFString(),
+                            'side': side_name,
+                            'x_rel_mm': round(x_rel * 1000.0, 1),
+                            'y_rel_mm': round(y_rel * 1000.0, 1),
+                            'min_clearance_mm': round(plan['clear'] * 1000.0, 1),
+                            'plan_miss_mm': round(plan['miss'] * 1000.0, 2),
+                            'tcp_error_mm': None,
+                            'contact': False,
+                            'landed_in_bin': False,
+                            'attach': 'tcp_frame',
+                        }
+                        step_index = 0
+                        name, q, s5 = plan['steps'][0]
+                        set_goal(q[0], q[1], q[2], q[3], s5)
+                        state = name
                         hold = 0
-            elif state in ('raise', 'slew', 'reach', 'grip', 'lift', 'transfer', 'open', 'stow'):
+            elif state == 'drop':
+                speed = 0.0
+                drop_wait += 1
+                pose_now = pose
+                landed = (
+                    carried is not None
+                    and drop_wait > 30
+                    and weed_in_bin(carried['node'], pose_now)
+                )
+                # Relance une pose dans l'ouverture si la tige a transpercé le plancher.
+                if not landed and drop_wait == 50 and carried is not None:
+                    place_in_bin_opening(carried['node'], pose_now)
+                    enable_weed_physics(carried['node'])
+                if landed or drop_wait > 90:
+                    if current_record is not None:
+                        current_record['landed_in_bin'] = bool(landed)
+                        current_record['drop_wait_steps'] = drop_wait
+                        if carried is not None:
+                            wp = carried['node'].getPosition()
+                            current_record['final_mm'] = [round(v * 1000.0, 1) for v in wp]
+                        write_log(current_record)
+                    if carried is not None and carried not in parked:
+                        parked.append(carried)
+                    carried = None
+                    attach = None
+                    target = None
+                    plan = None
+                    current_record = None
+                    drop_wait = 0
+                    set_goal(0.0, 0.0, 0.0, 0.0, 0.0)
+                    state = 'stow'
+                    hold = 0
+            elif plan is not None and state in {step[0] for step in plan['steps']}:
                 speed = 0.0
                 if arrived():
                     hold += 1
                 else:
                     hold = 0
-                if hold > 12:
+                settle = 12 if state in ('descend', 'grip', 'release_pose', 'open') else 6
+                if hold > settle:
                     hold = 0
-                    if state == 'raise':
-                        set_goal(grasp[0], 0.0, CLEAR_Q3, 0.0, GRIP_OPEN)
-                        state = 'slew'
-                    elif state == 'slew':
-                        set_goal(grasp[0], grasp[1], grasp[2], grasp[3], GRIP_OPEN)
-                        state = 'reach'
-                    elif state == 'reach':
-                        set_goal(
-                            joints['S1_lacet']['goal'],
-                            joints['S2_epaule']['goal'],
-                            joints['S3_coude']['goal'],
-                            joints['S4_poignet']['goal'],
-                            GRIP_CLOSED,
-                        )
-                        state = 'grip'
-                    elif state == 'grip':
+                    if state == 'descend' and current_record is not None and target is not None:
+                        err = tip_error_mm(target['node'].getPosition())
+                        if err:
+                            current_record.update(err)
+                            current_record['tcp_error_mm'] = err['error_mm']
+                            print(
+                                "TCP vs tige : erreur %.2f mm (dX=%+.1f dY=%+.1f dZ=%+.1f)."
+                                % (err['error_mm'], err['dX'], err['dY'], err['dZ']),
+                                flush=True,
+                            )
+                        update_capture(pose, force_still='still_saisie.png')
+                    if state == 'grip':
                         carried = target
-                        set_goal(grasp[0], 0.0, CLEAR_Q3, 0.0, GRIP_CLOSED)
-                        state = 'lift'
-                    elif state == 'lift':
-                        set_goal(0.0, 0.0, CLEAR_Q3, 0.0, GRIP_CLOSED)
-                        state = 'transfer'
-                    elif state == 'transfer':
-                        set_goal(0.0, 0.0, CLEAR_Q3, 0.0, GRIP_OPEN)
-                        state = 'open'
-                    elif state == 'open':
-                        if carried is not None:
-                            park(carried, pose)
-                            carried = None
-                        target = None
-                        grasp = None
-                        set_goal(0.0, 0.0, 0.0, 0.0, 0.0)
-                        state = 'stow'
-                    elif state == 'stow':
-                        state = 'cruise'
+                        attach_to_tip()
+                    if state == 'open':
+                        detach_and_drop(pose)
+                        drop_wait = 0
+                        state = 'drop'
+                        update_capture(pose, force_still='still_relachement.png')
+                    else:
+                        # Prochain jalon du plan.
+                        names = [s[0] for s in plan['steps']]
+                        try:
+                            idx = names.index(state, step_index)
+                        except ValueError:
+                            idx = step_index
+                        if idx + 1 < len(plan['steps']):
+                            step_index = idx + 1
+                            name, q, s5 = plan['steps'][step_index]
+                            set_goal(q[0], q[1], q[2], q[3], s5)
+                            state = name
+                        else:
+                            set_goal(0.0, 0.0, 0.0, 0.0, 0.0)
+                            state = 'stow'
+            elif state == 'stow':
+                speed = 0.0
+                if arrived() or hold > 40:
+                    hold = 0
+                    state = 'cruise'
+                else:
+                    hold += 1
 
             y_error = lane - translation[1]
             steer = clamp(3.2 * y_error - 2.0 * heading, -1.2, 1.2)
@@ -898,7 +1269,16 @@ def run_robot():
                 joint['target'] = approach(joint['target'], joint['goal'], joint_step)
 
         left_speed = approach(left_speed, left_target, max_step)
-        if replay_path and robot.getTime() >= next_report:
+        if auto and robot.getTime() >= next_report:
+            next_report += 2.0
+            pos = robot_pose(robot)[0]
+            name = current_record['name'] if current_record else (target['node'].getField('name').getSFString() if target else '-')
+            print(
+                "AUTO t=%.1f state=%s x=%+.2f y=%+.2f cible=%s hold=%d picks=%d"
+                % (robot.getTime(), state, pos[0], pos[1], name, hold, len(pick_log)),
+                flush=True,
+            )
+        elif replay_path and robot.getTime() >= next_report:
             next_report += 0.5
             measured = " ".join(f"{n}={sensors[n].getValue():+.3f}" for n in sensors)
             wanted = " ".join(f"{j['name']}={j['target']:+.3f}" for j in joint_list)

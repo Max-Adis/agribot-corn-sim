@@ -762,11 +762,12 @@ PROTO Agribot [
           ]
         }
         # Bac P14 570x440x240 posé à plat : fond + 4 parois, intérieur creux (la pince repose dedans).
+        # Fond collision 18 mm (dessus toujours à z=0,133) : une tige Ø 3-5 mm transperçait le fond de 6 mm.
         Pose {
-          translation -0.175 0 0.13
+          translation -0.175 0 0.124
           children [
             Box {
-              size 0.57 0.44 0.006
+              size 0.57 0.44 0.018
             }
           ]
         }
