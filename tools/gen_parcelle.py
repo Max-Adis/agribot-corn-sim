@@ -20,7 +20,10 @@ def noise(n, scales):
         out += a * np.array(Image.fromarray((small * 255).astype(np.uint8)).resize((n, n), Image.BICUBIC)) / 255.0
     return out / sum(a for _, a in scales)
 def save(arr, name, blur=0.6, q=92):
-    Image.fromarray((arr.clip(0, 1) * 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(blur)).save(os.path.join(T, name), quality=q)
+    path = os.path.join(T, name)
+    if os.path.exists(path) and os.environ.get("GEN_ASSETS") != "1":
+        return
+    Image.fromarray((arr.clip(0, 1) * 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(blur)).save(path, quality=q)
 v = noise(1024, [(64, 0.3), (16, 0.3), (4, 0.2), (1, 0.2)])
 a, b = np.array([0.26, 0.52, 0.14]), np.array([0.40, 0.68, 0.22])
 save(a * (1 - v[..., None]) + b * v[..., None], "gazon.jpg", 0.4)
@@ -62,7 +65,12 @@ def bshape(t, size, color, rough=0.6, metal=0.0, extra="", rot="0 0 1 0"):
 def bbox(t, size, rot="0 0 1 0"):
     return pose(t, rot, f"Box {{ size {size} }}")
 def write_proto(fname, text):
-    open(os.path.join(P, fname), "w").write(text)
+    path = os.path.join(P, fname)
+    # Ne pas écraser les PROTOs déjà retouchés (tiges d'adventices, etc.)
+    # sauf si GEN_ASSETS=1 (régénération complète).
+    if os.path.exists(path) and os.environ.get("GEN_ASSETS") != "1":
+        return
+    open(path, "w").write(text)
 
 # ---------------------------------------------------------------- CornPlantV8
 leaves = []
@@ -113,11 +121,22 @@ SPECIES = {
     "Commelina": ("Commelina : rosette lancéolée vert foncé (h ~5 cm).",
                   rosette(7, 0.10, 0.02, "0.16 0.48 0.18", 0.30, 0.005, 0.2) + rosette(4, 0.07, 0.018, "0.20 0.54 0.20", 0.6, 0.015), 0.05, 0.05),
 }
+# Tige saisisable (Ø × h) puis palet de pied pour reposer dans le bac P14.
+STEMS = {
+    "Acalypha": (0.0025, 0.035),
+    "Croton": (0.0025, 0.04),
+    "Commelina": (0.00225, 0.03),
+    "Gomphrena": (0.002, 0.02),
+    "Euphorbia": (0.0015, 0.02),
+}
 for sp, (comment, body, r, h) in SPECIES.items():
+    sr, sh = STEMS[sp]
+    stem = pose("0 0 %.4f" % (sh / 2), "0 0 1 0",
+                shape(f"Cylinder {{ height {sh} radius {sr} }}", "0.40 0.32 0.16", 0.75))
     write_proto(f"Weed{sp}.proto", HDR + f"""# {comment}
-# Adventice préhensible : nom « weed… » (reconnu par agribot_controller), petit cylindre de
-# collision (r {r} m, h {h} m) désactivable via « collision », Physics optionnelle (NULL = statique,
-# déplacée par le superviseur lors de la saisie).
+# Adventice préhensible : nom « weed… » (reconnu par agribot_controller), tige saisisable
+# Ø {2*sr*1000:.1f} × {sh*1000:.0f} mm (saisissable à 15 mm), collision = tige + palet de pied,
+# Physics optionnelle (NULL = statique, attachée au TCP puis lâchée dans le bac).
 PROTO Weed{sp} [
   field SFVec3f    translation 0 0 0
   field SFRotation rotation    0 0 1 0
@@ -131,10 +150,12 @@ PROTO Weed{sp} [
     rotation IS rotation
     name IS name
     children [
+    # Tige saisisable, axe vertical sur l'origine du PROTO.
+{stem}
 {chr(10).join(body)}
     ]
     %< if (fields.collision.value) {{ >%
-    boundingObject Pose {{ translation 0 0 {h/2:.4f} children [ Cylinder {{ height {h} radius {r} }} ] }}
+    boundingObject Group {{ children [ Pose {{ translation 0 0 {sh/2:.4f} children [ Cylinder {{ height {sh} radius {sr} }} ] }} Pose {{ translation 0 0 0.004 children [ Cylinder {{ height 0.008 radius 0.012 }} ] }} ] }}
     %< }} >%
     physics IS physics
   }}
@@ -292,14 +313,21 @@ PROTO ChargingStation [
 }
 """)
 
-# ---------------------------------------------------------------- géométrie parcelle (identique à preview_v2)
-NR, PITCH, RIDGE_W, RIDGE_H, SOIL = 6, 0.85, 0.25, 0.08, 0.01
+# ---------------------------------------------------------------- géométrie parcelle
+# Pas de 0,95 m entre axes (allées ~70 cm au-dessus, 66 cm entre pieds de butte).
+NR, PITCH, RIDGE_W, RIDGE_H, RIDGE_FOOT, SOIL = 6, 0.95, 0.25, 0.08, 0.29, 0.01
 ROW_Y = [-(NR - 1) * PITCH / 2 + PITCH * i for i in range(NR)]
 ALLEY_Y = [(ROW_Y[i] + ROW_Y[i + 1]) / 2 for i in range(NR - 1)]
 RX0, RX1, STEP = -3.0, 3.0, 0.5
 FRONT, REAR, LAT = 5.0, 3.5, 2.55
 FX0, FX1 = RX0 - FRONT, RX1 + REAR
-FY = ROW_Y[-1] + RIDGE_W / 2 + LAT
+# Clôture conservée 14,5 × 9,6 m : avec le pas 0,95 m le dégagement au pied de
+# butte extérieur tombe de 2,53 m à 2,28 m, encore largement suffisant.
+# (Garder LAT = 2,55 m élargirait la clôture à 10,10 m.)
+FENCE_X, FENCE_Y = 14.5, 9.6
+FY = FENCE_Y / 2.0
+if abs((FX1 - FX0) - FENCE_X) > 1e-9:
+    raise SystemExit("la longueur X de la clôture n'est plus 14,5 m")
 ZT = SOIL + RIDGE_H
 RBX, RBY = -7.0, 0.0
 SZ = SOIL + SH
@@ -311,9 +339,9 @@ def look_at(eye, tgt):
     ax = [(m[2, 1] - m[1, 2]) / s2, (m[0, 2] - m[2, 0]) / s2, (m[1, 0] - m[0, 1]) / s2]
     return f"{ax[0]:.4f} {ax[1]:.4f} {ax[2]:.4f} {an:.4f}"
 VP_ORI = look_at(np.array([-14.5, -12.5, 11.5]), (-0.9, 0.0, 0.0))
-w = [HDR + f"""# Parcelle AGRI-BOT clôturée (validée, « preview_v2 ») : {FX1-FX0:.1f} x {2*FY:.1f} m, 6 rangs de maïs de 6 m sur buttes,
-# allées de 60 cm, plants tous les 50 cm, 32 adventices sur les buttes entre les plants,
-# zone avant {FRONT} m (dock, borne, benne), zone arrière {REAR} m, dégagements latéraux {LAT} m.
+w = [HDR + f"""# Parcelle AGRI-BOT clôturée : {FX1-FX0:.1f} x {2*FY:.1f} m, 6 rangs de maïs de 6 m sur buttes,
+# allées de 70 cm (pas 0,95 m), plants tous les 50 cm, 32 adventices sur les buttes entre les plants,
+# zone avant {FRONT} m (dock, borne, benne), zone arrière {REAR} m, dégagement latéral au pied de butte 2,28 m.
 # Généré par tools/gen_parcelle.py. Repère ENU, Z vers le haut, rangs selon +X.
 EXTERNPROTO "https://raw.githubusercontent.com/cyberbotics/webots/R2025a/projects/objects/backgrounds/protos/TexturedBackground.proto"
 EXTERNPROTO "https://raw.githubusercontent.com/cyberbotics/webots/R2025a/projects/objects/backgrounds/protos/TexturedBackgroundLight.proto"
@@ -329,7 +357,7 @@ for sp in SPECIES:
 w.append(f"""
 WorldInfo {{
   info [
-    "Parcelle AGRI-BOT : 6 rangs x 13 plants (pas 0,50 m), allées 0,60 m (rangs à 0,85 m), allée centrale y = 0."
+    "Parcelle AGRI-BOT : 6 rangs x 13 plants (pas 0,50 m), allées 0,70 m (rangs à 0,95 m), allée centrale y = 0."
     "Dock à x = {RBX}, y = {RBY} (robot face aux rangs). Borne à gauche, benne à droite."
   ]
   title "AGRI-BOT parcelle"
@@ -435,4 +463,23 @@ w.append(f'''DEF AGRIBOT Agribot {{
   customData "lane_y=0.0 row_end_x={RX1}"
 }}''')
 open(os.path.join(W, "agribot_parcelle.wbt"), "w").write("\n".join(w) + "\n")
-print(dict(fence_m=(FX1 - FX0, 2 * FY), rows=NR, plants=k, weeds=len(weeds), alleys=[round(a, 3) for a in ALLEY_Y]))
+# Marge roue / pied de butte, robot centré dans l'allée (voie 480 mm, pneu 20 mm).
+wheel_outer = 0.24 + 0.020 / 2.0
+foot_inner = PITCH / 2.0 - RIDGE_FOOT / 2.0
+wheel_margin = foot_inner - wheel_outer
+side_clear_foot = FY - (ROW_Y[-1] + RIDGE_FOOT / 2.0)
+side_clear_top = FY - (ROW_Y[-1] + RIDGE_W / 2.0)
+print(dict(
+    fence_m=(FX1 - FX0, 2 * FY),
+    rows=NR,
+    pitch_m=PITCH,
+    row_y=[round(y, 3) for y in ROW_Y],
+    plants=k,
+    weeds=len(weeds),
+    alleys=[round(a, 3) for a in ALLEY_Y],
+    alley_top_m=round(PITCH - RIDGE_W, 3),
+    alley_foot_m=round(PITCH - RIDGE_FOOT, 3),
+    wheel_to_ridge_foot_margin_m=round(wheel_margin, 4),
+    side_clearance_foot_m=round(side_clear_foot, 3),
+    side_clearance_top_m=round(side_clear_top, 3),
+))

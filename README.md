@@ -3,6 +3,16 @@
 Mondes : `worlds/agribot_parcelle.wbt` (parcelle clôturée, dock, borne, benne) et `worlds/corn_field.wbt`.
 Contrôleur du robot : `controllers/agribot_controller` (clavier, manette, désherbage auto touche P).
 
+## Parcelle
+
+`worlds/agribot_parcelle.wbt` (généré par `tools/gen_parcelle.py`) : clôture 14,5 × 9,6 m,
+6 rangs de 6 m (13 plants tous les 0,50 m) sur buttes (dessus 25 cm, pied 29 cm, haut 8 cm),
+**pas de 0,95 m** entre axes, soit des allées d'environ 70 cm. 32 adventices uniquement
+sur les buttes, entre les plants. Dock, borne et benne inchangés. L'allée centrale est
+à y = 0 ; les deux rangs accessibles depuis cette allée sont à y = ±0,475 m.
+Marge roue–pied de butte (robot centré dans l'allée) : 80 mm de chaque côté.
+
+
 ## Piloter avec une manette
 
 ### Installation et branchement

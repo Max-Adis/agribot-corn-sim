@@ -29,8 +29,8 @@ SHOULDER_X = 0.170
 # v9b : épaule sur l'axe de lacet.
 SHOULDER_Y = 0.0
 SHOULDER_Z = 0.200
-# Allée entre les rangs y=0 et y=0.85. y=0 est un rang, pas le passage.
-LANE_Y = 0.425
+# Allée centrale y = 0 (rangs adjacents à ±0,475 m, pas 0,95 m).
+LANE_Y = 0.0
 ROW_END_X = 6.5
 
 # Longueurs XZ des translations Agribot.proto : S2→S3, S3→S4, S4→S5 (inchangées en v9b).
@@ -622,12 +622,11 @@ def run_robot():
     pad_reader = None
     pad_checked = False
     sensors = {}
-    if replay_path:
-        for joint in joint_list:
-            sensor = robot.getDevice(joint['name'] + '_sensor')
-            if sensor is not None:
-                sensor.enable(time_step)
-                sensors[joint['name']] = sensor
+    for joint in joint_list:
+        sensor = robot.getDevice(joint['name'] + '_sensor')
+        if sensor is not None:
+            sensor.enable(time_step)
+            sensors[joint['name']] = sensor
     next_report = 0.0
 
     print(
@@ -701,9 +700,12 @@ def run_robot():
 
     def arrived(tol=None):
         if tol is None:
-            tol = 0.015 if state in ('approach', 'descend', 'grip', 'release_pose') else 0.04
+            tol = 0.008 if state in ('approach', 'descend', 'grip', 'release_pose') else 0.04
         for joint in joint_list:
             if abs(joint['target'] - joint['goal']) > tol:
+                return False
+            sensor = sensors.get(joint['name'])
+            if sensor is not None and abs(sensor.getValue() - joint['goal']) > tol:
                 return False
         return True
 
@@ -886,6 +888,17 @@ def run_robot():
         mode = 'follow'
         look = (translation[0] + 0.7, translation[1] + 0.05, 0.22)
         cam = (translation[0] - 2.5, translation[1] - 2.2, 1.85)
+        if 'still_vue_generale.png' not in stills_done:
+            mode = 'overview'
+            cam = (-14.5, -12.5, 11.5)
+            look = (-0.9, 0.0, 0.0)
+            force_still = force_still or 'still_vue_generale.png'
+        elif state == 'cruise' and 'still_allee_basse.png' not in stills_done and translation[0] > -4.0:
+            mode = 'alley_low'
+            # Vue basse depuis l'arrière-côté : robot dans l'allée de 70 cm, buttes de part et d'autre.
+            cam = (translation[0] - 1.5, translation[1] - 0.55, 0.48)
+            look = (translation[0] + 0.7, translation[1] + 0.05, 0.10)
+            force_still = force_still or 'still_allee_basse.png'
         if state in ('descend', 'grip') and not first_grasp_shot:
             mode = 'grasp'
         if state in ('release_pose', 'open', 'drop'):
@@ -893,8 +906,8 @@ def run_robot():
         tip = get_tip()
         tip_p = tip.getPosition() if tip is not None else look
         if mode == 'grasp':
-            cam = (tip_p[0] - 0.35, tip_p[1] - 0.22, tip_p[2] + 0.22)
-            look = (tip_p[0], tip_p[1], tip_p[2])
+            cam = (tip_p[0] - 0.28, tip_p[1] - 0.38, tip_p[2] + 0.28)
+            look = (tip_p[0] + 0.02, tip_p[1] + 0.04, tip_p[2] - 0.02)
         elif mode == 'release':
             # Au-dessus de l'ouverture du bac.
             bx, by, bz = robot_to_world(-0.18, -0.05, 0.42, pose[0], pose[1])
@@ -939,7 +952,7 @@ def run_robot():
             x_rel, y_rel, _z_rel = world_to_robot(
                 position[0], position[1], position[2], translation, rotation
             )
-            if x_rel < -0.05 or x_rel > 3.0 or abs(y_rel) < 0.2 or abs(y_rel) > 0.85:
+            if x_rel < -0.05 or x_rel > 3.0 or abs(y_rel) < 0.25 or abs(y_rel) > 0.90:
                 continue
             on_left = y_rel > 0.0
             if not weed['seen'] and (left_green if on_left else right_green):
@@ -1214,7 +1227,7 @@ def run_robot():
                     hold += 1
                 else:
                     hold = 0
-                settle = 12 if state in ('descend', 'grip', 'release_pose', 'open') else 6
+                settle = 20 if state in ('descend', 'grip', 'release_pose', 'open') else 8
                 if hold > settle:
                     hold = 0
                     if state == 'descend' and current_record is not None and target is not None:

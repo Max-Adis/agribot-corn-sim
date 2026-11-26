@@ -26,8 +26,10 @@ LIMITS = ((-2.7925, 1.9199), (-0.7854, 3.9270), (-4.4506, 0.2618))
 S1_LIM = 2.30
 
 # Arrêt : 190 mm pour tenir le budget de jeu 8,6 mm (170 mm n'y arrive pas).
+# À y = +0,515 m (butte 0,475 + jitter), un x_rel < 188 mm n'a plus de solution
+# à jeu ≥ 8,6 mm (asymétrie TIP_Y). Fenêtre 188–205 mm.
 GRASP_X = 0.190
-GRASP_X0 = 0.175
+GRASP_X0 = 0.188
 GRASP_X1 = 0.205
 GRASP_HEIGHT = 0.015
 APPROACH_DZ = 0.050
@@ -56,7 +58,7 @@ LINK_GAP = 0.02
 
 # Parois du bac (centre, taille) dans le repère robot.
 _BIN_WALLS = (
-    ((-0.175, 0.0, 0.13), (0.57, 0.44, 0.006)),
+    ((-0.175, 0.0, 0.124), (0.57, 0.44, 0.018)),
     ((-0.4575, 0.0, 0.247), (0.005, 0.44, 0.24)),
     ((0.1075, 0.0, 0.247), (0.005, 0.44, 0.24)),
     ((-0.175, 0.2175, 0.247), (0.57, 0.005, 0.24)),
@@ -441,10 +443,10 @@ def pose_hits(yaw, q2, q3, q4):
 
 
 def canopy_y_ok(tip_y, weed_y_sign, lifting_on_ridge):
-    """Hors butte, le TCP doit rester dans l'allée (|y| < 0,30 m, bord du houppier)."""
+    """Hors butte, le TCP doit rester dans l'allée (bord du houppier ≈ |y| 0,35 m à pas 0,95 m)."""
     if lifting_on_ridge:
         return True
-    return abs(tip_y) < 0.30
+    return abs(tip_y) < 0.35
 
 
 def _lerp_q(a, b, t):
