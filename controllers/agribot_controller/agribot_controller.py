@@ -1,5 +1,8 @@
 """Contrôleur Agribot v9b : téléopération clavier ou manette (gamepad.py) et désherbage autonome.
 
+La mission parcelle complète (AGRIBOT_MISSION=1) est dans mission.py ; le mode
+manette / clavier et l'auto allée unique (AGRIBOT_AUTO ou touche P) restent inchangés.
+
 Géométrie alignée sur protos/Agribot.proto v9b. Le désherbage auto saisit la tige
 à 15 mm au-dessus de la butte, tire à la verticale, rétracte au-dessus du maïs,
 puis lâche l'adventice au-dessus du bac (pas de téléportation park()).
@@ -12,6 +15,7 @@ from controller import Keyboard, Supervisor
 
 import arm_ik
 from gamepad import GamepadControl, GamepadReader, ReplayJoystick
+import mission as mission_mod
 
 # 4.8 rad/s * rayon 0.0825 m ≈ 0.4 m/s
 MAX_WHEEL = 4.8
@@ -390,7 +394,9 @@ def is_weed(node):
     field = node.getField('name')
     if field is None:
         return False
-    return field.getSFString().startswith('weed')
+    name = field.getSFString()
+    # « weed_disposal_bin » n'est pas une adventice.
+    return name.startswith('weed') and 'disposal' not in name
 
 
 def collect_weeds(robot):
@@ -599,9 +605,27 @@ def run_robot():
     elif os.environ.get('AGRIBOT_FAST') != '1':
         camera.enable(64)
 
+    mission_mode = os.environ.get('AGRIBOT_MISSION') == '1'
     lidar = robot.getDevice('rplidar')
-    if lidar is not None and os.environ.get('AGRIBOT_FAST') != '1':
+    # En mission le lidar reste allumé même en AGRIBOT_FAST (suivi de rang).
+    if lidar is not None and (os.environ.get('AGRIBOT_FAST') != '1' or mission_mode):
         lidar.enable(128)
+
+    imu = robot.getDevice('imu')
+    if imu is not None:
+        imu.enable(time_step)
+    elif mission_mode:
+        print("IMU introuvable (InertialUnit « imu »).", flush=True)
+
+    wheel_sensors = {}
+    for enc_name in ('fl_sensor', 'fr_sensor', 'rl_sensor', 'rr_sensor'):
+        enc = robot.getDevice(enc_name)
+        if enc is None:
+            if mission_mode:
+                print("Codeur de roue introuvable : %s" % enc_name, flush=True)
+            continue
+        enc.enable(time_step)
+        wheel_sensors[enc_name] = enc
 
     keyboard = robot.getKeyboard()
     keyboard.enable(time_step)
@@ -645,6 +669,8 @@ def run_robot():
     max_step = WHEEL_ACCEL * dt
     joint_step = JOINT_SPEED * dt
     auto = os.environ.get('AGRIBOT_AUTO') == '1'
+    if mission_mode:
+        auto = True
     p_was = False
     state = 'stow'
     target = None
@@ -674,11 +700,36 @@ def run_robot():
             if node.getTypeName() == 'Viewpoint':
                 view_node = node
                 break
-    if auto:
+    if auto and not mission_mode:
         print("Désherbage auto activé (AGRIBOT_AUTO=1).", flush=True)
     if capture_dir:
         os.makedirs(capture_dir, exist_ok=True)
         os.makedirs(os.path.join(capture_dir, 'frames'), exist_ok=True)
+    mission = None
+    if mission_mode:
+        out_dir = os.environ.get('AGRIBOT_MISSION_DIR', capture_dir or '/workspace/agribot/sim/captures_mission')
+        os.makedirs(out_dir, exist_ok=True)
+        mission = mission_mod.Mission(robot, weeds, out_dir, cruise=CRUISE, dt=dt)
+        mission.print_plan()
+        print("Mission parcelle activée (AGRIBOT_MISSION=1). Guidage lidar+IMU+odom, GPS en journal seulement.", flush=True)
+        if os.environ.get('AGRIBOT_MISSION_DEBUG') == 'uturn':
+            # Saut au bout de l'allée A pour itérer les demi-tours sans 13 arrachages.
+            node = robot.getSelf()
+            node.getField('translation').setSFVec3f([3.50, 0.0, 0.114])
+            node.getField('rotation').setSFRotation([0.0, 0.0, 1.0, 0.0])
+            node.resetPhysics()
+            for weed in weeds:
+                name = weed['node'].getField('name').getSFString()
+                if any(it['name'] == name for it in mission.assigned.get('A', [])):
+                    weed['skip'] = True
+                    if weed not in parked:
+                        parked.append(weed)
+            mission.odom_x = 3.50
+            mission.odom_y = 0.0
+            mission.yaw = 0.0
+            mission.phase = 'alley'
+            mission.pass_i = 0
+            print("MISSION DEBUG uturn : départ x=3.50, passage A déjà « traité ».", flush=True)
     try:
         robot.getSelf().enableContactPointsTracking(time_step, True)
     except Exception as exc:
@@ -885,9 +936,21 @@ def run_robot():
         if not capture_dir:
             return
         translation = pose[0]
+        cap_mode = os.environ.get('AGRIBOT_CAPTURE_MODE', '')
         mode = 'follow'
         look = (translation[0] + 0.7, translation[1] + 0.05, 0.22)
         cam = (translation[0] - 2.5, translation[1] - 2.2, 1.85)
+        heading = heading_of(pose[1])
+        if cap_mode == 'mission' and mission is not None:
+            # Caméra suiveuse derrière le robot, selon le cap.
+            ch, sh = math.cos(heading), math.sin(heading)
+            cam = (translation[0] - 2.6 * ch, translation[1] - 2.6 * sh, 1.70)
+            look = (translation[0] + 0.8 * ch, translation[1] + 0.8 * sh, 0.20)
+        if cap_mode == 'mission' and 'still_depart.png' not in stills_done and translation[0] > -6.4:
+            mode = 'depart'
+            cam = (-5.2, -3.4, 2.4)
+            look = (-6.2, 0.0, 0.2)
+            force_still = force_still or 'still_depart.png'
         if 'still_vue_generale.png' not in stills_done:
             mode = 'overview'
             cam = (-14.5, -12.5, 11.5)
@@ -915,16 +978,29 @@ def run_robot():
             look = (bx, by, bz)
         set_view(cam[0], cam[1], cam[2], look[0], look[1], look[2])
         # Suivi : 1 image / 64 pas (~2 s de sim). Gros plan du 1er cycle : 1 / 4 pas.
+        # Mission : 1 couple suivi+zenithal / 48 pas (~1,5 s) pour une vidéo accélérée < 60 s.
         closeup = mode in ('grasp', 'release') and not (
             (mode == 'grasp' and first_grasp_shot) or (mode == 'release' and first_release_shot)
         )
-        period = 4 if closeup else 64
+        period = 4 if closeup else (48 if cap_mode == 'mission' else 64)
         if capture_i % period == 0:
-            frame = os.path.join(capture_dir, 'frames', 'f_%05d.png' % (capture_i // 2))
-            try:
-                robot.exportImage(frame, 80)
-            except Exception as exc:
-                print("exportImage : %s" % exc, flush=True)
+            if cap_mode == 'mission':
+                idx = capture_i // period
+                follow = os.path.join(capture_dir, 'frames', 'follow_%05d.png' % idx)
+                top = os.path.join(capture_dir, 'frames', 'top_%05d.png' % idx)
+                try:
+                    robot.exportImage(follow, 80)
+                    set_view(0.0, 0.0, 16.5, 0.0, 0.0, 0.0)
+                    robot.exportImage(top, 80)
+                    set_view(cam[0], cam[1], cam[2], look[0], look[1], look[2])
+                except Exception as exc:
+                    print("exportImage : %s" % exc, flush=True)
+            else:
+                frame = os.path.join(capture_dir, 'frames', 'f_%05d.png' % (capture_i // 2))
+                try:
+                    robot.exportImage(frame, 80)
+                except Exception as exc:
+                    print("exportImage : %s" % exc, flush=True)
         if force_still and force_still not in stills_done:
             path = os.path.join(capture_dir, force_still)
             try:
@@ -939,7 +1015,7 @@ def run_robot():
             first_release_shot = True
         capture_i += 1
 
-    def choose_target(pose, image):
+    def choose_target(pose, image, allowed=None):
         translation, rotation = pose
         best = None
         best_x = 1e9
@@ -947,6 +1023,9 @@ def run_robot():
         right_green = camera_sees_side(camera, image, False)
         for weed in weeds:
             if weed['skip'] or weed in parked or weed is carried:
+                continue
+            name = weed['node'].getField('name').getSFString()
+            if allowed is not None and name not in allowed:
                 continue
             position = weed['node'].getPosition()
             x_rel, y_rel, _z_rel = world_to_robot(
@@ -961,6 +1040,9 @@ def run_robot():
                 weed['seen'] = True
             # Brins trop fins : près du robot, la position de la touffe sur le rang suffit.
             if not weed['seen'] and x_rel < 1.6:
+                weed['seen'] = True
+            # Mission étape 2 : positions connues autorisées (la vision vient à l'étape 3).
+            if mission is not None and not weed['seen']:
                 weed['seen'] = True
             if not weed['seen']:
                 continue
@@ -1020,6 +1102,15 @@ def run_robot():
                 image = camera.getImage()
             except Exception:
                 image = None
+        if mission is not None:
+            mission.update_sensors(dt, wheel_sensors, imu, lidar, pose)
+            mission.watch_contacts(robot, pose, state)
+            # Stills mission : virage en fourrière, accostage.
+            if capture_dir:
+                if mission.phase in ('uturn', 'uturn_1', 'uturn_shift', 'uturn_2') and 'still_virage.png' not in stills_done:
+                    update_capture(pose, force_still='still_virage.png')
+                if mission.phase in ('dock_align', 'dock_spin', 'done') and 'still_dock.png' not in stills_done:
+                    update_capture(pose, force_still='still_dock.png')
 
         forward = 0.0
         turn = 0.0
@@ -1058,7 +1149,7 @@ def run_robot():
             update_live_metrics(pose)
             if state == 'lift' and hold == 5:
                 update_capture(pose, force_still='still_tirage.png')
-            elif state == 'cruise' and translation[0] > -3.5 and 'still_allee.png' not in stills_done:
+            elif state == 'cruise' and translation[0] > -3.5 and translation[0] < 3.0 and 'still_allee.png' not in stills_done:
                 update_capture(pose, force_still='still_allee.png')
             else:
                 update_capture(pose)
@@ -1074,8 +1165,13 @@ def run_robot():
                     print("Fin de simulation.", flush=True)
                     robot.simulationQuit(0)
                     continue
-            if robot.getTime() > 900.0:
-                print("Timeout 900 s, arrêt.", flush=True)
+            time_limit = 1500.0 if mission is not None else 900.0
+            if robot.getTime() > time_limit:
+                print("Timeout %.0f s, arrêt." % time_limit, flush=True)
+                if mission is not None:
+                    mission.t_end = robot.getTime()
+                    mission.write_report(pick_log)
+                    mission.close()
                 if log_path and pick_log:
                     summary = os.path.splitext(log_path)[0] + '_summary.json'
                     with open(summary, 'w', encoding='utf-8') as handle:
@@ -1090,8 +1186,42 @@ def run_robot():
             lane = lane_y
             speed = 0.0
             steer = 0.0
+            mission_wheels = None
 
-            if state == 'cruise':
+            if state == 'cruise' and mission is not None:
+                def _choose(pose_, allowed):
+                    return choose_target(pose_, image, allowed=allowed)
+                action = mission.on_cruise(
+                    pose, parked, target, _choose, GRASP_X0, GRASP_X1, world_to_robot
+                )
+                if action.get('target') is not None:
+                    target = action['target']
+                if action.get('brake') is not None:
+                    target = action['brake']
+                    speed = 0.0
+                    state = 'brake'
+                    hold = 0
+                    mission_wheels = (0.0, 0.0)
+                elif action.get('done') is not None:
+                    mission.write_report(pick_log)
+                    mission.close()
+                    if capture_dir:
+                        update_capture(pose, force_still='still_dock.png')
+                    print("BILAN_MISSION %d/32 adventices enlevées, durée %s s, dock %s." % (
+                        mission.report.get('weeds_removed', 0) if mission.report else 0,
+                        mission.report.get('mission_time_s') if mission.report else '?',
+                        mission.report.get('dock_error') if mission.report else {},
+                    ), flush=True)
+                    try:
+                        robot.movieStopRecording()
+                    except Exception:
+                        pass
+                    robot.simulationQuit(0)
+                    continue
+                else:
+                    mission_wheels = action.get('wheels', (0.0, 0.0))
+                    speed = mission.speed_hint
+            elif state == 'cruise':
                 if translation[0] > row_end_x:
                     if not announced_end:
                         print("Fin du rang.", flush=True)
@@ -1272,12 +1402,25 @@ def run_robot():
                 else:
                     hold += 1
 
-            y_error = lane - translation[1]
-            steer = clamp(3.2 * y_error - 2.0 * heading, -1.2, 1.2)
-            if state != 'cruise' or speed == 0.0:
-                steer = 0.0
-            left_target = clamp(speed - steer, -MAX_WHEEL, MAX_WHEEL)
-            right_target = clamp(speed + steer, -MAX_WHEEL, MAX_WHEEL)
+            if mission_wheels is not None:
+                left_target = clamp(mission_wheels[0], -MAX_WHEEL, MAX_WHEEL)
+                right_target = clamp(mission_wheels[1], -MAX_WHEEL, MAX_WHEEL)
+                if mission is not None and getattr(mission, 'hard_stop', False):
+                    left_speed = 0.0
+                    right_speed = 0.0
+                    left_target = 0.0
+                    right_target = 0.0
+                elif abs(left_target - right_target) > 0.25:
+                    # Virage : appliquer le différentiel tout de suite (pas de rampe).
+                    left_speed = left_target
+                    right_speed = right_target
+            else:
+                y_error = lane - translation[1]
+                steer = clamp(3.2 * y_error - 2.0 * heading, -1.2, 1.2)
+                if state != 'cruise' or speed == 0.0:
+                    steer = 0.0
+                left_target = clamp(speed - steer, -MAX_WHEEL, MAX_WHEEL)
+                right_target = clamp(speed + steer, -MAX_WHEEL, MAX_WHEEL)
             for joint in joint_list:
                 joint['target'] = approach(joint['target'], joint['goal'], joint_step)
 
@@ -1286,9 +1429,16 @@ def run_robot():
             next_report += 2.0
             pos = robot_pose(robot)[0]
             name = current_record['name'] if current_record else (target['node'].getField('name').getSFString() if target else '-')
+            extra = ""
+            if mission is not None:
+                extra = " phase=%s pass=%s lidar=%s" % (
+                    mission.phase,
+                    mission.current_pass()['id'] if mission.current_pass() else '-',
+                    'LOCK' if mission.lidar.lock else '-',
+                )
             print(
-                "AUTO t=%.1f state=%s x=%+.2f y=%+.2f cible=%s hold=%d picks=%d"
-                % (robot.getTime(), state, pos[0], pos[1], name, hold, len(pick_log)),
+                "AUTO t=%.1f state=%s x=%+.2f y=%+.2f cible=%s hold=%d picks=%d roues=%+.2f,%+.2f%s"
+                % (robot.getTime(), state, pos[0], pos[1], name, hold, len(pick_log), left_target, right_target, extra),
                 flush=True,
             )
         elif replay_path and robot.getTime() >= next_report:

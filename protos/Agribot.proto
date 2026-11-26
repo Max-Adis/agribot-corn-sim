@@ -111,6 +111,11 @@ PROTO Agribot [
         type "rotating"
         defaultFrequency 10
       }
+      # Centrale inertielle (cap, tangage, roulis) — guidage en mission, comme sur le robot réel.
+      InertialUnit {
+        translation 0.17 0 0.20
+        name "imu"
+      }
       # Bras v9b. Pas de boîte de collision sur le bras (comme en v7) : au repos la pince
       # est dans le bac. Couples : DS3235 35 kg·cm = 3.43 N·m, RDS5160 60 kg·cm = 5.88 N·m.
       HingeJoint {
@@ -472,6 +477,9 @@ PROTO Agribot [
             acceleration 48.5
             sound ""
           }
+          PositionSensor {
+            name "fl_sensor"
+          }
         ]
         endPoint Solid {
           translation 0.3 0.24 0.0825
@@ -539,6 +547,9 @@ PROTO Agribot [
             maxTorque 12
             acceleration 48.5
             sound ""
+          }
+          PositionSensor {
+            name "fr_sensor"
           }
         ]
         endPoint Solid {
@@ -608,6 +619,9 @@ PROTO Agribot [
             acceleration 48.5
             sound ""
           }
+          PositionSensor {
+            name "rl_sensor"
+          }
         ]
         endPoint Solid {
           translation -0.3 0.24 0.0825
@@ -675,6 +689,9 @@ PROTO Agribot [
             maxTorque 12
             acceleration 48.5
             sound ""
+          }
+          PositionSensor {
+            name "rr_sensor"
           }
         ]
         endPoint Solid {

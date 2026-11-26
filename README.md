@@ -12,6 +12,22 @@ sur les buttes, entre les plants. Dock, borne et benne inchangés. L'allée cent
 à y = 0 ; les deux rangs accessibles depuis cette allée sont à y = ±0,475 m.
 Marge roue–pied de butte (robot centré dans l'allée) : 80 mm de chaque côté.
 
+## Mission parcelle (désherbage autonome de tout le champ)
+
+`AGRIBOT_MISSION=1` lance un contrôleur de mission séparé du mode manette / clavier
+et de l'auto allée unique (`AGRIBOT_AUTO=1` ou touche P), qui restent disponibles.
+
+Le robot quitte le dock, parcourt les cinq allées y = 0, +0,95, +1,90, −1,90,
+−0,95 m (serpentin), arrache les adventices des buttes adjacentes (32/32,
+aucun passage extérieur nécessaire), fait demi-tour en fourrière (3,5 m à
+l'arrière, zone avant entre buttes et dalle) et revient s'accoster sur la dalle.
+
+Guidage transposable au robot réel : odométrie des roues + IMU (cap) + suivi
+de rang par le RPLIDAR (échos des tiges / feuilles de maïs). La pose
+superviseur / un GPS ne sert que de vérité terrain pour le journal (écart
+latéral, distance roue–pied, erreur d'accostage).
+
+Journal et médias : `AGRIBOT_MISSION_DIR` (défaut `/workspace/agribot/sim/captures_mission`).
 
 ## Piloter avec une manette
 
