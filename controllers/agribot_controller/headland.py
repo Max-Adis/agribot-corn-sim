@@ -284,7 +284,7 @@ def _reverse_two90(xs, ys, y_goal, r, dy):
     return _merge(chunks)
 
 
-def build_rear_shift(x, y, yaw, y_goal, prealign=PREALIGN, radius=0.80):
+def build_rear_shift(x, y, yaw, y_goal, prealign=2.00, radius=0.80):
     """Décalage latéral en fourrière ARRIÈRE, cap de travail π inchangé.
 
     On recule (x croissant) pour changer de file, puis on pré-aligne au moins
@@ -548,6 +548,10 @@ class PathFollower:
         self.hold = 0
         self.e_lat = 0.0
         self.h_err = 0.0
+        # Tolérances d'arrivée (pré-alignement). Serrées pour les décalages
+        # arrière : un cap à 0,02 rad à l'entrée = 30 mm d'écart 1,5 m plus loin.
+        self.tol_e = 0.045
+        self.tol_h = 0.07
 
     def _closest(self, x, y):
         # Cherche autour de l'index courant (la courbe est monotone).
@@ -652,7 +656,7 @@ class PathFollower:
             for k in range(pre_i, min(i, len(self.path) - 1)):
                 along_pre += math.hypot(self.path[k + 1][0] - self.path[k][0], self.path[k + 1][1] - self.path[k][1])
         yaw_err = wrap(cyaw - yaw)
-        lined_up = (ctag == 'prealign' and abs(e) < 0.045 and abs(yaw_err) < 0.07
+        lined_up = (ctag == 'prealign' and abs(e) < self.tol_e and abs(yaw_err) < self.tol_h
                     and along_pre >= 0.90)
         if lined_up or (remaining < 0.12 and abs(e) < 0.06 and abs(yaw_err) < 0.10 and i >= pre_i):
             self.hold += 1

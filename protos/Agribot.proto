@@ -121,6 +121,31 @@ PROTO Agribot [
       # recaler l'y dès le pré-alignement (dernier plant à |x|=3,0 m).
       # Latéral : recalage en allée. Avant-latéral 65° : échos des derniers plants
       # dès le pré-alignement (|x|≈3,5–3,8 m, plants à |x|=3,0 m).
+      # Capteurs de butte (ToF type VL53L1X sous le châssis, entre les roues) :
+      # rayon horizontal à 7 cm du sol (milieu du flanc supérieur, 1–9 cm) vers la butte voisine
+      # (flanc à 0,35 m de l'axe d'allée ⇒ ≈ 0,15 m au centre). Recale y en allée.
+      DistanceSensor {
+        translation 0 0.20 0.07
+        rotation 0 0 1 1.570796
+        name "ridge_ds_left"
+        type "generic"
+        numberOfRays 1
+        lookupTable [
+          0.0 0.0 0
+          0.60 0.60 0
+        ]
+      }
+      DistanceSensor {
+        translation 0 -0.20 0.07
+        rotation 0 0 1 -1.570796
+        name "ridge_ds_right"
+        type "generic"
+        numberOfRays 1
+        lookupTable [
+          0.0 0.0 0
+          0.60 0.60 0
+        ]
+      }
       DistanceSensor {
         translation 0 0.28 0.42
         rotation 1 0 0 1.570796

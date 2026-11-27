@@ -628,7 +628,7 @@ def run_robot():
         wheel_sensors[enc_name] = enc
 
     row_ds = {}
-    for ds_name in ('row_ds_left', 'row_ds_right', 'row_ds_fl', 'row_ds_fr'):
+    for ds_name in ('row_ds_left', 'row_ds_right', 'row_ds_fl', 'row_ds_fr', 'ridge_ds_left', 'ridge_ds_right'):
         ds = robot.getDevice(ds_name)
         if ds is None:
             if mission_mode:
@@ -757,6 +757,39 @@ def run_robot():
             mission.phase = 'alley'
             mission.pass_i = 0
             print("MISSION DEBUG rear : départ x=3.50, tous les passages déjà « vides » — test des manœuvres seulement.", flush=True)
+        elif debug == 'ridge':
+            # Recale butte : départ décalé de +30 mm dans l'allée A (odom croit y=0), marche arrière cap 0.
+            node = robot.getSelf()
+            node.getField('translation').setSFVec3f([1.50, 0.03, 0.114])
+            node.getField('rotation').setSFRotation([0.0, 0.0, 1.0, 0.0])
+            node.resetPhysics()
+            for weed in weeds:
+                weed['skip'] = True
+                if weed not in parked:
+                    parked.append(weed)
+            mission.odom_x = 1.50
+            mission.odom_y = 0.0
+            mission.yaw = 0.0
+            mission.pass_i = len(mission_mod.PASSES)
+            mission.phase = 'return'
+            print("MISSION DEBUG ridge : GT y=+0,030, odom y=0, retour en marche arrière.", flush=True)
+        elif debug == 'ridgeD':
+            node = robot.getSelf()
+            node.getField('translation').setSFVec3f([3.60, -1.88, 0.114])
+            node.getField('rotation').setSFRotation([0.0, 0.0, 1.0, math.pi])
+            node.resetPhysics()
+            for weed in weeds:
+                weed['skip'] = True
+                if weed not in parked:
+                    parked.append(weed)
+            mission.odom_x = 3.60
+            mission.odom_y = -1.90
+            mission.yaw = math.pi
+            mission.pass_i = 3
+            mission._rev_lane_y = -1.90
+            mission._probe_n0 = 0
+            mission.phase = os.environ.get('AGRIBOT_RIDGED_PHASE', 'probe')
+            print("MISSION DEBUG ridgeD : GT y=-1,880, odom -1,900, sonde cap π.", flush=True)
         elif debug == 'final':
             # Fin du passage E, déjà revenu en fourrière arrière en marche arrière (cap π).
             node = robot.getSelf()
@@ -784,8 +817,7 @@ def run_robot():
             mission.odom_y = 0.0
             mission.yaw = 0.0
             mission.pass_i = len(mission_mod.PASSES)
-            mission.phase = 'dock_path'
-            mission._docking = 'turn'
+            mission.phase = 'dock_rev'
             print("MISSION DEBUG dock : départ x=-5.20 y=0 cap 0, créneau arrière vers le box.", flush=True)
         elif debug == 'radius':
             node = robot.getSelf()
@@ -1242,7 +1274,7 @@ def run_robot():
                     print("Fin de simulation.", flush=True)
                     robot.simulationQuit(0)
                     continue
-            time_limit = 1500.0 if mission is not None else 900.0
+            time_limit = 3600.0 if mission is not None else 900.0
             if robot.getTime() > time_limit:
                 print("Timeout %.0f s, arrêt." % time_limit, flush=True)
                 if mission is not None:

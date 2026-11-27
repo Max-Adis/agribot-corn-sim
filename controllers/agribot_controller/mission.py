@@ -39,6 +39,10 @@ RIDGE_X1 = 3.20
 REAR_X = 4.40
 FRONT_X = -4.70
 DOCK_X = -7.0
+LANE_STEP = 0.95
+PROBE_X = 2.70  # centre robot, ~0,5 m entre les buttes (fin des buttes x=3,20)
+RIDGE_DS_NOM = 0.15  # rayon à ~7 cm : flanc du dessus de butte (25 cm) à 0,35 m de l axe
+RIDGE_GAIN = 0.08
 DOCK_Y = 0.0
 DOCK_YAW = 0.0
 # Sortie de rampe, encore avant les buttes.
@@ -284,6 +288,10 @@ class Mission:
         self._uturn_meta = None
         self.ds_left = None
         self.ds_right = None
+        self.ridge_l = None
+        self.ridge_r = None
+        self._ridge_n = 0
+        self._ridge_big = 0
         self._ds_rezero_n = 0
         self._calib = None
         self.failed = None
@@ -531,6 +539,24 @@ class Mission:
     def watch_contacts(self, robot, pose, state):
         if os.environ.get('AGRIBOT_NO_CONTACTS') == '1':
             return
+        if os.environ.get('AGRIBOT_CONTACT_DUMP') == '1' and self.phase in ('dock_path', 'dock_align', 'return'):
+            t = self.robot.getTime()
+            if t - getattr(self, '_dump_t', -10.0) >= 0.5:
+                self._dump_t = t
+                try:
+                    pts = robot.getSelf().getContactPoints(True)
+                    seen = {}
+                    for pt in pts:
+                        nd = robot.getFromId(pt.node_id)
+                        nm = ''
+                        if nd is not None:
+                            f = nd.getField('name')
+                            nm = (nd.getTypeName() or '') + ':' + (f.getSFString() if f is not None else '')
+                        k = nm
+                        seen.setdefault(k, []).append(tuple(round(v, 3) for v in pt.point))
+                    print("DUMP t=%.2f phase=%s %s" % (t, self.phase, json.dumps({k: v[:3] + [len(v)] for k, v in seen.items()})), flush=True)
+                except Exception as exc:
+                    print("DUMP err %s" % exc, flush=True)
         try:
             points = robot.getSelf().getContactPoints(True)
         except Exception:
@@ -597,8 +623,71 @@ class Mission:
             return None
         return val
 
+    def _ridge_rezero(self, row_ds):
+        """Recale y sur les flancs des buttes (2 ToF sous le châssis, rayon horizontal).
+
+        Flanc de la butte (dessus 25 cm) à 0,35 m de l'axe d'allée ; capteurs à
+        ±0,20 m du centre ⇒ 0,15 m chacun quand le robot est centré. On n'accepte
+        la mesure que si les deux flancs sont vus (somme ≈ 0,30 m) : ça valide
+        d'être réellement entre deux buttes, sans se fier à l'odom x.
+        """
+        self.ridge_l = self._read_ridge(row_ds.get('ridge_ds_left'))
+        self.ridge_r = self._read_ridge(row_ds.get('ridge_ds_right'))
+        dl, dr = self.ridge_l, self.ridge_r
+        if os.environ.get('AGRIBOT_RIDGE_TRACE') == '1':
+            t = self.robot.getTime()
+            if t - getattr(self, '_ridge_tr', -10.0) >= 1.0:
+                self._ridge_tr = t
+                def _rv(n):
+                    try:
+                        return '%.4f' % row_ds[n].getValue()
+                    except Exception:
+                        return '—'
+                print("RIDGE t=%.1f raw L=%s R=%s odom y=%+.4f yaw=%+.4f" % (t, _rv('ridge_ds_left'), _rv('ridge_ds_right'), self.odom_y, self.yaw), flush=True)
+        if dl is None or dr is None:
+            return
+        c = math.cos(self.yaw)
+        axis = 0.0 if c > 0.0 else math.pi
+        h = wrap(self.yaw - axis)
+        if abs(h) > 0.12:
+            return
+        ch = math.cos(h)
+        if abs((dl + dr) * ch - 2.0 * RIDGE_DS_NOM) > 0.03:
+            return
+        lane = round(self.odom_y / LANE_STEP) * LANE_STEP
+        if abs(lane) > 1.91:
+            return
+        sign = 1.0 if c > 0.0 else -1.0
+        # δ>0 : robot décalé vers SA gauche (dL plus court). Gauche du robot = +Y à cap 0.
+        y_meas = lane + sign * 0.5 * (dr - dl) * ch
+        innov = y_meas - self.odom_y
+        if abs(innov) > 0.08:
+            return
+        self.odom_y += RIDGE_GAIN * innov
+        self._ridge_n += 1
+        if abs(innov) > 0.006:
+            self._ridge_big += 1
+            if self._ridge_big <= 12 or self._ridge_big % 50 == 0:
+                print("MISSION recale butte y : innov %+.1f mm (dL=%.3f dR=%.3f allée %+.2f, odom y=%+.3f)."
+                      % (innov * 1000.0, dl, dr, lane, self.odom_y), flush=True)
+
+    def _read_ridge(self, device):
+        if device is None:
+            return None
+        try:
+            val = device.getValue()
+        except Exception:
+            return None
+        if val is None or val < 0.04 or val > 0.40:
+            return None
+        return val
+
     def _update_row_ds(self, row_ds, spec):
         """Recale y sur la géométrie des rangs (échos des tiges, y compris en nored)."""
+        if row_ds and os.environ.get('AGRIBOT_NO_RIDGE') != '1':
+            self._ridge_rezero(row_ds)
+        if os.environ.get('AGRIBOT_ROW_DS_OLD') != '1':
+            return
         self.ds_left = None
         self.ds_right = None
         self.ds_fl = None
@@ -770,10 +859,10 @@ class Mission:
         trans, _ = gt_pose
         gt_x, gt_y = trans[0], trans[1]
         dock_ok = self.phase in (
-            'undock', 'return', 'dock_turn1', 'dock_turn2', 'dock_path', 'dock_align', 'done'
+            'undock', 'return', 'dock_rev', 'dock_turn1', 'dock_turn2', 'dock_path', 'dock_align', 'done'
         ) or (
             self.phase == 'stop'
-            and self._after_stop in ('return', 'dock_turn1', 'dock_turn2', 'dock_path', 'dock_align', 'done')
+            and self._after_stop in ('return', 'dock_rev', 'probe', 'dock_turn1', 'dock_turn2', 'dock_path', 'dock_align', 'done')
         )
         reason = None
         if gt_x > 6.05:
@@ -890,6 +979,38 @@ class Mission:
         if self.phase == 'dock_path':
             return self._follow_headland(gt_pose)
 
+        if self.phase == 'probe':
+            lane = self._rev_lane_y
+            got = self._ridge_n - getattr(self, '_probe_n0', 0)
+            if self.odom_x <= PROBE_X or gt_x <= PROBE_X - 0.10 or (got >= 60 and self.odom_x <= PROBE_X + 0.25):
+                print("MISSION sonde allée y=%+.2f : %d recalages butte, odom y=%+.4f (GT %+.4f). Recul."
+                      % (lane, got, self.odom_y, gt_y), flush=True)
+                self._rev_t0 = None
+                self._request_stop('reverse_to_rear')
+                return {'wheels': (0.0, 0.0)}
+            left, right = self._steer_cmd(1.20, math.pi, lane, self.odom_y)
+            return {'wheels': (left, right)}
+
+        if self.phase == 'dock_rev':
+            # Créneau final : marche arrière droite cap 0 sur la rampe et la dalle.
+            # Pas de Stanley ici : sur la rampe le différentiel ne fait presque pas
+            # tourner le châssis, un gros ω ne ferait que patiner (essai 03:40 :
+            # roues −0,55/−1,97, odom +0,47 m d'avance). Cap tenu, correction y douce.
+            dx = DOCK_X - self.odom_x
+            if dx > -0.06:
+                print("MISSION créneau arrière terminé (odom=%+.3f,%+.3f imu=%+.3f, GT=%+.3f,%+.3f)."
+                      % (self.odom_x, self.odom_y, self.yaw, gt_x, gt_y), flush=True)
+                self._dock_align_t0 = None
+                self._request_stop('dock_align')
+                return {'wheels': (0.0, 0.0)}
+            if gt_x < -7.10:
+                return self._finish(gt_pose)
+            speed = -1.21 if self.odom_x > -6.70 else -0.80
+            h_err = wrap(self.yaw - DOCK_YAW)
+            dy = DOCK_Y - self.odom_y
+            steer = clamp(-1.0 * dy - 2.0 * h_err, -0.12, 0.12)
+            return {'wheels': (speed - steer, speed + steer)}
+
         if self.phase == 'reverse_to_rear':
             return self._reverse_to_rear(gt_pose)
 
@@ -924,7 +1045,7 @@ class Mission:
                 self.odom_x = gt_x
                 self.odom_y = gt_y
                 self.follower = None
-                self._request_stop('dock_path')
+                self._request_stop('dock_rev' if abs(wrap(self.yaw)) < math.pi / 2.0 else 'dock_path')
                 return {'wheels': (0.0, 0.0)}
             if abs(wrap(self.yaw)) < math.pi / 2.0:
                 # Cap 0 (après le demi-tour arrière en marche arrière) : on recule
@@ -1347,6 +1468,39 @@ class Mission:
             self._dock_align_t0 = None
             self._request_stop('dock_align')
             return
+        final = getattr(self, '_shift_final', None)
+        probe_final = (self.pass_i < len(PASSES) and final is not None
+                       and abs(self._shift_y - final) <= 0.01
+                       and getattr(self, '_probed_lane', None) is None
+                       and os.environ.get('AGRIBOT_NO_PROBE') != '1')
+        if probe_final:
+            # Allée cible atteinte par S : sonde 0,5 m pour recaler y sur les buttes,
+            # recul droit (±1 mm), puis vraie entrée. Erreur d'entrée = recul, pas S.
+            print(
+                "MISSION S final terminé (y=%+.2f) : sonde de recalage avant le passage."
+                % final, flush=True,
+            )
+            self._probed_lane = final
+            self._rev_lane_y = final
+            self._rev_t0 = None
+            self._manoeuvre = True
+            self._probe_n0 = self._ridge_n
+            self._request_stop('probe')
+            return
+        if (self.pass_i < len(PASSES) and final is not None
+                and abs(self._shift_y - final) > 0.01):
+            print(
+                "MISSION S intermédiaire terminé (y=%+.2f), recul puis S suivant vers y=%+.2f."
+                % (self._shift_y, final), flush=True,
+            )
+            self._rev_lane_y = self._shift_y
+            self._rev_t0 = None
+            self._manoeuvre = True
+            # Sonde : on avance ~0,5 m dans cette allée (libre au milieu, adventices
+            # seulement sur les buttes) pour recaler y sur les flancs, puis on recule.
+            self._probe_n0 = self._ridge_n
+            self._request_stop('probe')
+            return
         # On conserve l'y odométrique (pas de snap sur l'allée, ça masquerait une erreur de virage).
         if self.pass_i >= len(PASSES):
             print("MISSION retour vers le dock (allée y=0, %s)." % ("marche arrière cap 0" if abs(wrap(self.yaw)) < math.pi / 2.0 else "cap −X"), flush=True)
@@ -1381,6 +1535,8 @@ class Mission:
         else:
             self._shift_y = nxt['lane_y']
             self._work_yaw = nxt['yaw']
+        self._shift_final = self._shift_y
+        self._probed_lane = None
         dy = self._shift_y - y_now
         if dy >= 0.0:
             self._shift_yaw = math.pi / 2.0
@@ -1503,6 +1659,16 @@ class Mission:
     def _build_lane_change(self):
         if self.pass_i >= len(PASSES):
             return self._build_rev_uturn()
+        # Grand décalage (C→D, Δy=−3,80) : enchaîner des S de 0,95 m d'une allée
+        # à la voisine (S validés à ±2 mm) plutôt qu'un 2×90° qui patine (22–29 mm).
+        final = getattr(self, '_shift_final', None)
+        if final is None:
+            final = self._shift_y
+        dy_tot = final - self.odom_y
+        if abs(dy_tot) > 1.20:
+            self._shift_y = round((self.odom_y + math.copysign(LANE_STEP, dy_tot)) / LANE_STEP) * LANE_STEP
+        else:
+            self._shift_y = final
         path, meta = build_rear_shift(
             self.odom_x, self.odom_y, self.yaw, self._shift_y,
         )
@@ -1510,6 +1676,8 @@ class Mission:
         self._uturn_y0 = self.odom_y
         self._uturn_t0 = self.robot.getTime()
         self.follower = PathFollower(path, v=0.08, k_stanley=1.2)
+        self.follower.tol_e = 0.006
+        self.follower.tol_h = 0.012
         self.phase = 'lane_change'
         self._manoeuvre = True
         print(
