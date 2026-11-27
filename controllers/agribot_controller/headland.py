@@ -27,7 +27,7 @@ DS = 0.04
 WHEEL_CMD_MAX = 2.8  # bien sous 4,8 ; 2,2 sous-virait le 180° A→B (r=0,55, SKID=1,5)
 WHEEL_ROLL_MIN = 0.045  # m/s, les deux roues restent en roulement
 # Palier d'arrivée en marche arrière (centre robot), loin de la clôture 6,50.
-REAR_STAGE_X = 4.20
+REAR_STAGE_X = 3.95
 X_REAR_MIN = 3.85
 X_REAR_MAX = 5.90
 

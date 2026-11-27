@@ -629,6 +629,8 @@ def run_robot():
 
     row_ds = {}
     for ds_name in ('row_ds_left', 'row_ds_right', 'row_ds_fl', 'row_ds_fr', 'ridge_ds_left', 'ridge_ds_right'):
+        if ds_name.startswith('row_ds') and os.environ.get('AGRIBOT_ROW_DS_OLD') != '1':
+            continue  # anciens capteurs (visée avant, inutiles) : non activés
         ds = robot.getDevice(ds_name)
         if ds is None:
             if mission_mode:
@@ -741,6 +743,43 @@ def run_robot():
             mission.phase = 'alley'
             mission.pass_i = 0
             print("MISSION DEBUG uturn : départ x=3.50, passage A déjà « traité ».", flush=True)
+        elif debug == 'uturn2':
+            # Fin de A avec les 2 dernières adventices (x≈2,25) puis demi-tour A→B : reproduit le blocage de la mission complète.
+            node = robot.getSelf()
+            node.getField('translation').setSFVec3f([1.60, 0.0, 0.114])
+            node.getField('rotation').setSFRotation([0.0, 0.0, 1.0, 0.0])
+            node.resetPhysics()
+            for weed in weeds:
+                name = weed['node'].getField('name').getSFString()
+                if name not in ('weed_19_commelina', 'weed_25_gomphrena'):
+                    weed['skip'] = True
+                    if weed not in parked:
+                        parked.append(weed)
+            mission.odom_x = 1.60
+            mission.odom_y = 0.0
+            mission.yaw = 0.0
+            mission.phase = 'alley'
+            mission.pass_i = 0
+            print("MISSION DEBUG uturn2 : x=1.60, 2 dernières adventices de A puis demi-tour.", flush=True)
+        elif debug == 'lcB':
+            # Fin de B (dernière adventice x=0,75) puis marche arrière + S B→C : reproduit le glissement de la mission complète.
+            node = robot.getSelf()
+            node.getField('translation').setSFVec3f([1.30, 0.95, 0.114])
+            node.getField('rotation').setSFRotation([0.0, 0.0, 1.0, math.pi])
+            node.resetPhysics()
+            for weed in weeds:
+                name = weed['node'].getField('name').getSFString()
+                if name != os.environ.get('LCB_WEED', 'weed_26_acalypha'):
+                    weed['skip'] = True
+                    if weed not in parked:
+                        parked.append(weed)
+            mission.odom_x = 1.30
+            mission.odom_y = 0.95
+            mission.yaw = math.pi
+            mission.pass_i = 1
+            mission._probed_lane = 0.95
+            mission.phase = 'alley'
+            print("MISSION DEBUG lcB : x=1.30 y=0.95 cap π, dernière adventice de B puis S vers C.", flush=True)
         elif debug == 'rear':
             # Enchaînement des manœuvres sans arrachage (toutes les adventices déjà « traitées »).
             node = robot.getSelf()
@@ -1451,6 +1490,12 @@ def run_robot():
                         write_log(current_record)
                     if carried is not None and carried not in parked:
                         parked.append(carried)
+                    if carried is not None and os.environ.get('AGRIBOT_DROP_REMOVE', '1') == '1':
+                        try:
+                            carried['node'].getField('physics').removeSF()
+                        except Exception as exc:
+                            print("removeSF %s" % exc, flush=True)
+                        carried['node'].getField('translation').setSFVec3f([30.0 + len(parked), 30.0, 0.5])
                     carried = None
                     attach = None
                     target = None

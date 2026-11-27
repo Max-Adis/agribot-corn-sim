@@ -539,7 +539,7 @@ class Mission:
     def watch_contacts(self, robot, pose, state):
         if os.environ.get('AGRIBOT_NO_CONTACTS') == '1':
             return
-        if os.environ.get('AGRIBOT_CONTACT_DUMP') == '1' and self.phase in ('dock_path', 'dock_align', 'return'):
+        if os.environ.get('AGRIBOT_CONTACT_DUMP') == '1' and self.phase in ('dock_path', 'dock_align', 'return', 'uturn', 'lane_change', 'reverse_to_rear'):
             t = self.robot.getTime()
             if t - getattr(self, '_dump_t', -10.0) >= 0.5:
                 self._dump_t = t
@@ -554,6 +554,16 @@ class Mission:
                             nm = (nd.getTypeName() or '') + ':' + (f.getSFString() if f is not None else '')
                         k = nm
                         seen.setdefault(k, []).append(tuple(round(v, 3) for v in pt.point))
+                    tr, rot = pose
+                    gz = [(round(pt.point[0], 3), round(pt.point[1], 3), round(pt.point[2], 3)) for pt in pts if getattr(pt, 'node_id', 0) and robot.getFromId(pt.node_id) is not None and robot.getFromId(pt.node_id).getTypeName() != 'Robot' and pt.point[2] < 0.05]
+                    cur = list(self._enc_prev) if self._enc_prev else []
+                    prv = getattr(self, '_dump_enc', None)
+                    self._dump_enc = cur
+                    if prv and cur:
+                        print("WHEELRATE fl,fr,rl,rr rad/s = %s" % [round((cur[i] - prv[i]) / 0.5, 2) for i in range(4)], flush=True)
+                    sp = robot.getSelf().getPosition(); so = robot.getSelf().getOrientation(); sv = robot.getSelf().getVelocity()
+                    print("SELF pos=%s up_z=%.4f vel=%s" % ([round(v, 4) for v in sp], so[8], [round(v, 3) for v in sv]), flush=True)
+                    print("POSE z=%.4f tilt=%.4f grounds=%d" % (tr[2], math.acos(max(-1.0, min(1.0, rot[8]))) if rot is not None and len(rot) >= 9 else -1, len(gz)), flush=True)
                     print("DUMP t=%.2f phase=%s %s" % (t, self.phase, json.dumps({k: v[:3] + [len(v)] for k, v in seen.items()})), flush=True)
                 except Exception as exc:
                     print("DUMP err %s" % exc, flush=True)
@@ -869,7 +879,7 @@ class Mission:
             reason = 'gt_rear_fence'
         elif abs(gt_y) > 3.80:
             reason = 'gt_side_fence'
-        elif (not dock_ok) and gt_x < -4.90:
+        elif (not dock_ok) and gt_x < -4.90 and not (self.phase == 'alley' and self.pass_i == 0 and gt_x > -5.60):
             reason = 'gt_front_ramp'
         if reason is None:
             return None
