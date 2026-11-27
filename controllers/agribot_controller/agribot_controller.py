@@ -608,7 +608,7 @@ def run_robot():
     mission_mode = os.environ.get('AGRIBOT_MISSION') == '1'
     lidar = robot.getDevice('rplidar')
     # En mission le lidar reste allumé même en AGRIBOT_FAST (suivi de rang).
-    if lidar is not None and (os.environ.get('AGRIBOT_FAST') != '1' or mission_mode):
+    if lidar is not None and (os.environ.get('AGRIBOT_FAST') != '1' or mission_mode) and os.environ.get('AGRIBOT_NO_LIDAR') != '1':
         lidar.enable(128)
 
     imu = robot.getDevice('imu')
@@ -1079,10 +1079,19 @@ def run_robot():
         view_node.getField('position').setSFVec3f(eye)
         view_node.getField('orientation').setSFRotation(ax + [a])
 
+    pending_top = [None]
+
     def update_capture(pose, force_still=None):
         nonlocal capture_i, first_grasp_shot, first_release_shot
         if not capture_dir:
             return
+        if pending_top[0] is not None:
+            # La vue zénithale a été posée au pas précédent : elle est rendue maintenant.
+            try:
+                robot.exportImage(pending_top[0], 80)
+            except Exception as exc:
+                print("exportImage : %s" % exc, flush=True)
+            pending_top[0] = None
         translation = pose[0]
         cap_mode = os.environ.get('AGRIBOT_CAPTURE_MODE', '')
         mode = 'follow'
@@ -1130,7 +1139,7 @@ def run_robot():
         closeup = mode in ('grasp', 'release') and not (
             (mode == 'grasp' and first_grasp_shot) or (mode == 'release' and first_release_shot)
         )
-        period = 4 if closeup else (48 if cap_mode == 'mission' else 64)
+        period = 48 if cap_mode == 'mission' else (4 if closeup else 64)
         if capture_i % period == 0:
             if cap_mode == 'mission':
                 idx = capture_i // period
@@ -1139,8 +1148,7 @@ def run_robot():
                 try:
                     robot.exportImage(follow, 80)
                     set_view(0.0, 0.0, 16.5, 0.0, 0.0, 0.0)
-                    robot.exportImage(top, 80)
-                    set_view(cam[0], cam[1], cam[2], look[0], look[1], look[2])
+                    pending_top[0] = top
                 except Exception as exc:
                     print("exportImage : %s" % exc, flush=True)
             else:
@@ -1251,7 +1259,7 @@ def run_robot():
             except Exception:
                 image = None
         if mission is not None:
-            mission.update_sensors(dt, wheel_sensors, imu, lidar, pose, row_ds=row_ds)
+            mission.update_sensors(dt, wheel_sensors, imu, (None if os.environ.get('AGRIBOT_NO_LIDAR') == '1' else lidar), pose, row_ds=row_ds)
             mission.watch_contacts(robot, pose, state)
             # Stills mission : virage en fourrière, accostage.
             if capture_dir:
