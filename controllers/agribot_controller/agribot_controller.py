@@ -757,6 +757,36 @@ def run_robot():
             mission.phase = 'alley'
             mission.pass_i = 0
             print("MISSION DEBUG rear : départ x=3.50, tous les passages déjà « vides » — test des manœuvres seulement.", flush=True)
+        elif debug == 'final':
+            # Fin du passage E, déjà revenu en fourrière arrière en marche arrière (cap π).
+            node = robot.getSelf()
+            node.getField('translation').setSFVec3f([4.20, -0.95, 0.114])
+            node.getField('rotation').setSFRotation([0.0, 0.0, 1.0, math.pi])
+            node.resetPhysics()
+            for weed in weeds:
+                weed['skip'] = True
+                if weed not in parked:
+                    parked.append(weed)
+            mission.odom_x = 4.20
+            mission.odom_y = -0.95
+            mission.yaw = math.pi
+            mission.pass_i = len(mission_mod.PASSES)
+            mission._shift_y = 0.0
+            mission._request_stop('lane_change')
+            print("MISSION DEBUG final : (4,20, −0,95) cap π, demi-tour arrière en marche arrière puis retour dock.", flush=True)
+        elif debug == 'dock':
+            # Test court du créneau : déjà cap 0 (le 180° se fera en fourrière arrière).
+            node = robot.getSelf()
+            node.getField('translation').setSFVec3f([-5.20, 0.0, 0.114])
+            node.getField('rotation').setSFRotation([0.0, 0.0, 1.0, 0.0])
+            node.resetPhysics()
+            mission.odom_x = -5.20
+            mission.odom_y = 0.0
+            mission.yaw = 0.0
+            mission.pass_i = len(mission_mod.PASSES)
+            mission.phase = 'dock_path'
+            mission._docking = 'turn'
+            print("MISSION DEBUG dock : départ x=-5.20 y=0 cap 0, créneau arrière vers le box.", flush=True)
         elif debug == 'radius':
             node = robot.getSelf()
             node.getField('translation').setSFVec3f([4.20, 0.0, 0.114])

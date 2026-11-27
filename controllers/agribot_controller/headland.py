@@ -349,6 +349,168 @@ def build_rear_shift(x, y, yaw, y_goal, prealign=PREALIGN, radius=0.80):
     return path, meta
 
 
+
+def build_dock_stage(x, y, xs=-4.90):
+    """Marche arrière cap π jusqu'au palier du 180° (fourrière avant, hors dalle)."""
+    y0 = y
+    path = _headed_straight(x, y, xs, y0, math.pi, 'exit_rev')
+    meta = {
+        'kind': 'dock_stage',
+        'radius': 0.0,
+        'x_min': min(x, xs),
+        'x_max': max(x, xs),
+        'y_min': min(y, y0),
+        'y_max': max(y, y0),
+        'x_end': xs,
+        'y_end': y0,
+        'n': len(path),
+        'prealign': 0.0,
+        'x_turn': xs,
+        'mid': 0.0,
+    }
+    return path, meta
+
+
+def build_dock_turn(x, y, yaw, dock_x=-7.0, dock_y=0.0, radius=0.55):
+    """Accostage : 180° AVANT r=0,55 en fourrière avant, puis créneau cap 0.
+
+    Le 180° arrière serré sur dalle (r≈0,22) sous-vire ; le 180° arrière r=0,55
+    dans la zone avant n'a pas fait tourner le cap (roues saturées, IMU figé).
+    On reprend le 180° AVANT prouvé A→B : cap π, ventre vers l'OUEST, r=0,55,
+    dans la zone libre entre la bordure (x=−6,0) et les buttes (x=−3,20).
+    Le palier est xs=−4,90 (x_min≈−5,45, encore à l'est de la rampe).
+    Ensuite créneau arrière cap 0 jusqu'au box ; y est revenu à 0 avant la benne.
+    """
+    r = max(radius, 0.55)
+    xs = -4.90
+    heading = math.pi
+    chunks = []
+    y0 = y
+    # Si on n'est pas encore au palier, l'appelant est censé avoir stagé ;
+    # on tolère un petit reliquat.
+    if x < xs - 0.03:
+        chunks.append(_headed_straight(x, y, xs, y0, heading, 'exit_rev'))
+    elif x > xs + 0.03:
+        chunks.append(_headed_straight(x, y, xs, y0, heading, 'exit'))
+    # 180° sud, marche AVANT, ventre ouest. Fin (xs, y0-2r, cap 0).
+    chunks.append(_arc(xs, y0 - r, r, math.pi / 2.0, math.pi / 2.0 + math.pi, True, 'arc1'))
+    x1, y1, h1, _ = chunks[-1][-1]
+    dy = dock_y - y1
+    if abs(dy) < 0.02:
+        chunks.append(_headed_straight(x1, y1, dock_x, dock_y, 0.0, 'prealign'))
+    else:
+        r_s = max(0.80, abs(dy) / 2.0 + 0.10)
+        pts, ex, ey, eh = _s_curve_reverse(x1, y1, 0.0, dy, r_s, 'rshift')
+        clipped = [pt for pt in pts if pt[0] >= dock_x - 0.02]
+        if not clipped:
+            clipped = [pts[0], (dock_x, dock_y, 0.0, 'prealign')]
+        else:
+            if clipped[-1][0] > dock_x + 0.08:
+                clipped.append((dock_x, dock_y, 0.0, 'prealign'))
+            else:
+                clipped[-1] = (dock_x, dock_y, 0.0, 'prealign')
+        chunks.append(clipped)
+    path = _merge(chunks)
+    if path:
+        x_e, y_e, _, tag = path[-1]
+        path[-1] = (x_e, y_e, 0.0, tag)
+    xs_all = [p[0] for p in path] if path else [x]
+    ys_all = [p[1] for p in path] if path else [y]
+    meta = {
+        'kind': 'dock_fwd_180',
+        'radius': r,
+        'x_min': min(xs_all),
+        'x_max': max(xs_all),
+        'y_min': min(ys_all),
+        'y_max': max(ys_all),
+        'x_end': path[-1][0] if path else x,
+        'y_end': path[-1][1] if path else y,
+        'n': len(path),
+        'prealign': 1.0,
+        'x_turn': xs,
+        'mid': 0.0,
+    }
+    return path, meta
+
+
+def build_dock_approach(x, y, yaw, dock_x=-7.0, dock_y=0.0):
+    """Créneau d'accostage cap 0 : reculer vers le box, y tenu / S si besoin.
+
+    Pas de 180° ici : le cap 0 a déjà été obtenu en fourrière arrière.
+    On ne passe jamais cap π à l'ouest de la rampe (cale à x≈−7,56).
+    """
+    chunks = []
+    if abs(wrap(yaw)) > 0.5:
+        raise ValueError('build_dock_approach attend un cap ≈ 0, pas %.2f' % yaw)
+    dy = dock_y - y
+    if abs(dy) >= 0.03:
+        r_s = max(0.80, abs(dy) / 2.0 + 0.10)
+        pts, ex, ey, eh = _s_curve_reverse(x, y, 0.0, dy, r_s, 'rshift')
+        chunks.append(pts)
+        x1, y1 = ex, ey
+    else:
+        x1, y1 = x, y
+    # Dernier mètre étiqueté prealign (arrivée du suiveur).
+    x_pre = min(x1, dock_x + 1.00)
+    if x1 - x_pre > 0.04:
+        chunks.append(_headed_straight(x1, y1, x_pre, dock_y, 0.0, 'exit_rev'))
+        chunks.append(_headed_straight(x_pre, dock_y, dock_x, dock_y, 0.0, 'prealign'))
+    else:
+        chunks.append(_headed_straight(x1, y1, dock_x, dock_y, 0.0, 'prealign'))
+    path = _merge(chunks)
+    path = [pt for pt in path if pt[0] >= dock_x - 0.02]
+    if not path:
+        path = [(x, y, 0.0, 'prealign'), (dock_x, dock_y, 0.0, 'prealign')]
+    else:
+        path[-1] = (dock_x, dock_y, 0.0, 'prealign')
+    xs_all = [p[0] for p in path]
+    ys_all = [p[1] for p in path]
+    meta = {
+        'kind': 'dock_approach',
+        'radius': 0.80,
+        'x_min': min(xs_all),
+        'x_max': max(xs_all),
+        'y_min': min(ys_all),
+        'y_max': max(ys_all),
+        'x_end': path[-1][0],
+        'y_end': path[-1][1],
+        'n': len(path),
+        'prealign': 1.0,
+        'x_turn': x,
+        'mid': 0.0,
+    }
+    return path, meta
+
+
+
+def build_rev_uturn(x, y, yaw, y_goal, radius=NOMINAL_R, prealign=PREALIGN):
+    """Demi-tour en MARCHE ARRIÈRE en fourrière arrière : cap π → cap 0.
+
+    Cinématiquement, un robot qui recule cap π se déplace comme un robot
+    « virtuel » cap 0 en marche avant. On réutilise donc la géométrie du
+    demi-tour avant A→B (validée à 2–3 mm) pour ce robot virtuel, puis on
+    retourne le cap véhicule de π et on marque les segments en marche arrière.
+    Fin : (x≈3,6, y_goal), cap véhicule 0, le robot recule vers −X dans l'allée
+    (déjà sarclée) jusqu'au dock, sans jamais tourner côté dock.
+    """
+    vpath, meta = build_uturn(x, y, 0.0, y_goal, math.pi, True, radius=radius, prealign=prealign)
+    remap = {'exit': 'exit_rev', 'shift': 'rshift', 'arc1': 'rarc1', 'arc2': 'rarc2'}
+    path = [(px, py, wrap(ph + math.pi), remap.get(tg, tg)) for px, py, ph, tg in vpath]
+    if path:
+        x1, y1, _, tg = path[-1]
+        path[-1] = (x1, y1, 0.0, tg)
+    xs_all = [p[0] for p in path]
+    ys_all = [p[1] for p in path]
+    meta = dict(meta)
+    meta.update({
+        'kind': 'rev_uturn',
+        'x_min': min(xs_all), 'x_max': max(xs_all),
+        'y_min': min(ys_all), 'y_max': max(ys_all),
+        'n': len(path),
+    })
+    return path, meta
+
+
 def wheels_from_vw(v, omega):
     """v signé (m/s), ω (rad/s). Roulement des deux roues, plafond 2,2 rad/s.
 
@@ -423,8 +585,10 @@ class PathFollower:
         tag = self.path[i][3]
         if tag in ('exit_rev', 'rshift', 'rarc1', 'rarc2') or tag.startswith('r'):
             return True
-        if tag == 'prealign' or tag in ('exit', 'arc1', 'arc2', 'shift'):
+        if tag in ('exit', 'arc1', 'arc2', 'shift'):
             return False
+        # prealign et tags inconnus : déduire du déplacement vs cap véhicule
+        # (le créneau d'accostage cap 0 vers x=−7 est en marche arrière).
         j = i if i + 1 < len(self.path) else max(0, i - 1)
         if j + 1 >= len(self.path):
             return False

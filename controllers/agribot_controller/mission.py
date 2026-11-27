@@ -27,7 +27,7 @@ import math
 import os
 from collections import defaultdict
 
-from headland import PathFollower, build_uturn, build_rear_shift, REAR_STAGE_X, WHEEL_CMD_MAX, wheels_from_vw
+from headland import PathFollower, build_rev_uturn, build_uturn, build_rear_shift, build_dock_turn, build_dock_stage, build_dock_approach, REAR_STAGE_X, WHEEL_CMD_MAX, wheels_from_vw
 
 # Géométrie parcelle (pas 0,95 m).
 RIDGE_Y = (-2.375, -1.425, -0.475, 0.475, 1.425, 2.375)
@@ -290,6 +290,7 @@ class Mission:
         self._rev_lane_y = 0.0
         self._rev_t0 = None
         self._manoeuvre = False  # True pendant reverse / fourrière (plafond roues)
+        self._docking = False
 
     # ----- plan de couverture -------------------------------------------------
     def _assign(self, weeds):
@@ -528,6 +529,8 @@ class Mission:
             self.samples.append(row)
 
     def watch_contacts(self, robot, pose, state):
+        if os.environ.get('AGRIBOT_NO_CONTACTS') == '1':
+            return
         try:
             points = robot.getSelf().getContactPoints(True)
         except Exception:
@@ -767,10 +770,10 @@ class Mission:
         trans, _ = gt_pose
         gt_x, gt_y = trans[0], trans[1]
         dock_ok = self.phase in (
-            'undock', 'return', 'dock_turn1', 'dock_turn2', 'dock_align', 'done'
+            'undock', 'return', 'dock_turn1', 'dock_turn2', 'dock_path', 'dock_align', 'done'
         ) or (
             self.phase == 'stop'
-            and self._after_stop in ('return', 'dock_turn1', 'dock_turn2', 'dock_align', 'done')
+            and self._after_stop in ('return', 'dock_turn1', 'dock_turn2', 'dock_path', 'dock_align', 'done')
         )
         reason = None
         if gt_x > 6.05:
@@ -884,6 +887,9 @@ class Mission:
         if self.phase == 'lane_change':
             return self._follow_headland(gt_pose)
 
+        if self.phase == 'dock_path':
+            return self._follow_headland(gt_pose)
+
         if self.phase == 'reverse_to_rear':
             return self._reverse_to_rear(gt_pose)
 
@@ -898,19 +904,33 @@ class Mission:
             # Déclenchement sur la pose vraie : l'odom x peut avoir 0,5 m d'avance
             # après 12 m de transit (essai précédent : odom −6,92 / GT −6,38, virage
             # trop tôt puis coincé à −7,12). Équivalent test d'une balise de dalle.
-            if gt_x <= -6.55:
+            if gt_x <= -5.20:
                 print(
-                    "MISSION sur la dalle (GT x=%.3f y=%.3f, odom x=%.3f), "
-                    "deux quarts de tour vers cap +X."
+                    "MISSION approche dock (GT x=%.3f y=%.3f, odom x=%.3f), "
+                    "créneau final en marche arrière cap 0 vers le box."
                     % (gt_x, gt_y, self.odom_x),
                     flush=True,
                 )
-                self._shift_yaw = math.pi / 2.0  # premier quart, côté nord (dalle large)
                 self._work_yaw = DOCK_YAW
-                self._dock_t0 = self.robot.getTime()
-                self._dock_gt0 = (gt_x, gt_y)
-                self._request_stop('dock_turn1')
+                # Balise de dalle (test) : on recale odom sur GT une fois,
+                # équivalent d'un repère dock / AprilTag, puis on suit un
+                # trajet 180° vers l'EST (évite la borne au nord et la cale à l'ouest).
+                print(
+                    "MISSION recale odom sur la dalle (test/balise) "
+                    "(odom %+.3f,%+.3f → GT %+.3f,%+.3f)."
+                    % (self.odom_x, self.odom_y, gt_x, gt_y),
+                    flush=True,
+                )
+                self.odom_x = gt_x
+                self.odom_y = gt_y
+                self.follower = None
+                self._request_stop('dock_path')
                 return {'wheels': (0.0, 0.0)}
+            if abs(wrap(self.yaw)) < math.pi / 2.0:
+                # Cap 0 (après le demi-tour arrière en marche arrière) : on recule
+                # dans l'allée A déjà sarclée, cap tenu, jusqu'à la balise de dalle.
+                left, right = self._reverse_hold(-min(self.speed_hint, 1.6), DOCK_YAW, DOCK_Y, self.odom_y)
+                return {'wheels': (left, right)}
             left, right = self._steer_cmd(self.speed_hint, math.pi, DOCK_Y, self.odom_y)
             return {'wheels': (left, right)}
 
@@ -968,27 +988,44 @@ class Mission:
             return {'wheels': (left, right)}
 
         if self.phase == 'dock_align':
+            trans, _ = gt_pose
+            gt_x, gt_y = trans[0], trans[1]
+            if os.environ.get('AGRIBOT_DOCK_TRACE') == '1':
+                print("TRACE dock_align t=%.3f gt=%.4f,%.4f odom=%.4f,%.4f yaw=%.4f hold=%d"
+                      % (self.robot.getTime(), gt_x, gt_y, self.odom_x, self.odom_y, self.yaw, self.hold), flush=True)
+            if not hasattr(self, '_dock_align_t0') or self._dock_align_t0 is None:
+                self._dock_align_t0 = self.robot.getTime()
+            # Ne pas pousser le nez dans la cale (centre ≈ −7,12 cap π).
+            if gt_x < -7.08 and abs(wrap(self.yaw - math.pi)) < 0.5:
+                print(
+                    "MISSION accostage : butée dalle cap π (GT x=%.3f), arrêt."
+                    % gt_x, flush=True,
+                )
+                return self._finish(gt_pose)
+            # Fin de créneau en marche arrière, cap 0 tenu. Critère sur l'odométrie
+            # (l'erreur d'accostage est ensuite mesurée en GT dans le rapport).
+            # Garde-fou : centre jamais à l'ouest de −7,10 (cale arrière ≈ −7,53,
+            # demi-longueur 0,45) : on ne pousse jamais contre la cale.
             dx = DOCK_X - self.odom_x
             dy = DOCK_Y - self.odom_y
-            if abs(dx) < DOCK_XY_DONE and abs(dy) < DOCK_XY_DONE and abs(wrap(self.yaw - DOCK_YAW)) < DOCK_YAW_DONE:
+            if gt_x < -7.10:
+                print("MISSION accostage : garde-fou cale (GT x=%.3f), arrêt." % gt_x, flush=True)
+                return self._finish(gt_pose)
+            close = abs(dx) < 0.008 and abs(dy) < DOCK_XY_DONE
+            if close:
                 self.hold += 1
             else:
                 self.hold = 0
-            if self.hold > 20:
+            if self.hold > 8 or (self.robot.getTime() - self._dock_align_t0) > 25.0:
                 return self._finish(gt_pose)
-            # Petits pas : d'abord y, puis x, cap tenu à 0.
-            if abs(dy) > DOCK_XY_DONE:
-                # Déplacement latéral : spin to ±π/2 would be long; crab by spin-in-place a bit is ugly.
-                # Short sideways via a brief heading tweak while creeping.
-                speed = clamp(1.8 * dy, -1.2, 1.2)
-                # To move +Y with heading 0, left faster (CCW? wait left faster → +Y yes if we also need rotation...
-                # Actually to translate +Y with heading 0 we must turn or strafe; we can't strafe.
-                # Turn toward the error then creep, or spin to π/2, shift, spin back — overkill for a few cm.
-                # Use a curved approach: desired yaw = atan2(dy, max(dx, 0.15)) small.
-                des = clamp(1.8 * dy, -0.35, 0.35)
-                left, right = self._steer_cmd(0.7 if abs(dy) > 0.03 else 0.4, des, DOCK_Y, self.odom_y)
+            if close:
+                return {'wheels': (0.0, 0.0)}
+            speed = clamp(4.0 * dx, -0.8, 0.8)
+            if abs(speed) < 0.25:
+                speed = 0.25 if speed > 0 else -0.25
+            if speed < 0:
+                left, right = self._reverse_hold(speed, DOCK_YAW, None, self.odom_y)
             else:
-                speed = clamp(2.5 * dx, -1.4, 1.4)
                 left, right = self._steer_cmd(speed, DOCK_YAW, DOCK_Y, self.odom_y)
             return {'wheels': (left, right)}
 
@@ -1059,6 +1096,8 @@ class Mission:
         if self.follower is None:
             if self.phase == 'lane_change':
                 self._build_lane_change()
+            elif self.phase == 'dock_path':
+                self._build_dock_follower()
             else:
                 self._build_follower()
         if self.follower is None:
@@ -1072,7 +1111,24 @@ class Mission:
         # ni laisser l'odom déraper jusqu'à coincer le châssis (segfault webots-bin).
         odom_slip = abs(self.odom_x - gt_x) > 1.20 or abs(self.odom_y - gt_y) > 0.80
         into_rows = self.phase == 'lane_change' and gt_x < 3.65
-        if gt_y < y_lo or gt_y > y_hi or gt_x > 6.15 or gt_x < -5.55 or odom_slip or into_rows:
+        if self.phase == 'dock_path':
+            y_lo = min(y_lo, -1.55)
+            y_hi = max(y_hi, 0.50)
+            # Ne pas dériver vers les rangs (buttes dès x≈−3,20).
+            if gt_x > -4.20:
+                print(
+                    "MISSION accostage dérive vers les rangs, arrêt (GT x=%.3f)."
+                    % gt_x, flush=True,
+                )
+                self.follower = None
+                self.failed = {'reason': 'dock_into_rows', 'gt': [round(gt_x, 3), round(gt_y, 3)],
+                               'odom': [round(self.odom_x, 3), round(self.odom_y, 3)], 'test_only': True}
+                self.t_end = self.robot.getTime()
+                self.finished = True
+                self.report = self.build_report(None)
+                return {'wheels': (0.0, 0.0), 'done': self.report}
+        west_ok = self.phase == 'dock_path'
+        if gt_y < y_lo or gt_y > y_hi or gt_x > 6.15 or (gt_x < -5.55 and not west_ok) or odom_slip or into_rows:
             print(
                 "MISSION suivi perdu, arrêt (GT=%+.2f,%+.2f, bande y=[%.2f,%.2f])."
                 % (gt_x, gt_y, y_lo, y_hi),
@@ -1280,9 +1336,20 @@ class Mission:
 
     def _enter_after_uturn(self):
 
+        if getattr(self, '_docking', False) == 'stage':
+            print("MISSION palier d'accostage atteint, 180° avant vers le sud.", flush=True)
+            self.follower = None
+            self._request_stop('dock_path')
+            return
+        if getattr(self, '_docking', False):
+            self._docking = False
+            print("MISSION 180° d'accostage terminé, ajustement fin.", flush=True)
+            self._dock_align_t0 = None
+            self._request_stop('dock_align')
+            return
         # On conserve l'y odométrique (pas de snap sur l'allée, ça masquerait une erreur de virage).
         if self.pass_i >= len(PASSES):
-            print("MISSION retour vers le dock (allée y=0, cap −X).", flush=True)
+            print("MISSION retour vers le dock (allée y=0, %s)." % ("marche arrière cap 0" if abs(wrap(self.yaw)) < math.pi / 2.0 else "cap −X"), flush=True)
             self._request_stop('return')
         else:
             spec = self.current_pass()
@@ -1353,7 +1420,8 @@ class Mission:
         dy = 0.0 if y_target is None else (y_target - y_est)
         k_lat = 2.0
         k_yaw = 2.6
-        steer = k_lat * dy - k_yaw * h_err
+        # Cap π : dy>0 ⇒ ω>0 ; cap 0 : dy>0 ⇒ ω<0 (signe −cos ψ).
+        steer = -math.cos(desired_yaw) * k_lat * dy - k_yaw * h_err
         if abs(h_err) > 0.12:
             # Priorité au cap : un écart de lacet en reculant envoie dans la butte.
             steer = -k_yaw * h_err
@@ -1433,6 +1501,8 @@ class Mission:
         return {'wheels': (left, right)}
 
     def _build_lane_change(self):
+        if self.pass_i >= len(PASSES):
+            return self._build_rev_uturn()
         path, meta = build_rear_shift(
             self.odom_x, self.odom_y, self.yaw, self._shift_y,
         )
@@ -1448,6 +1518,70 @@ class Mission:
             % (
                 meta['kind'], meta['radius'], meta['prealign'],
                 meta['x_min'], meta['x_max'], meta['n'], self._shift_y,
+            ),
+            flush=True,
+        )
+
+    def _build_rev_uturn(self):
+        """Après le dernier passage : demi-tour en marche arrière (cap π → 0) vers y=0."""
+        path, meta = build_rev_uturn(self.odom_x, self.odom_y, self.yaw, DOCK_Y)
+        self._uturn_meta = meta
+        self._uturn_y0 = self.odom_y
+        self._shift_y = DOCK_Y
+        self._work_yaw = DOCK_YAW
+        self._uturn_t0 = self.robot.getTime()
+        self.follower = PathFollower(path, v=0.13, k_stanley=1.4)
+        self.phase = 'uturn'
+        self._manoeuvre = True
+        print(
+            "MISSION demi-tour arrière en marche arrière (cap π → 0) : r=%.2f, "
+            "x∈[%.2f,%.2f], y∈[%.2f,%.2f], %d pts, vers y=%+.2f cap 0 (retour dock en marche arrière)."
+            % (meta['radius'], meta['x_min'], meta['x_max'], meta['y_min'], meta['y_max'],
+               meta['n'], DOCK_Y),
+            flush=True,
+        )
+
+    def _build_dock_follower(self):
+        # Cap ≈ 0 : créneau arrière vers le box (stratégie retenue).
+        # Cap ≈ π en fourrière avant : les 180° avant/arrière n'ont pas tourné
+        # (roues 0,43/2,80, IMU figé) alors que le même ordre fonctionne
+        # en fourrière arrière. On n'essaie plus ici.
+        if abs(wrap(self.yaw)) <= 0.50:
+            path, meta = build_dock_approach(self.odom_x, self.odom_y, self.yaw)
+            self._docking = 'turn'
+        else:
+            print(
+                "MISSION accostage refusé : cap≈π en zone avant (imu=%+.2f, "
+                "GT/odom x=%.2f). Le 180° doit se faire en fourrière arrière."
+                % (self.yaw, self.odom_x),
+                flush=True,
+            )
+            self.failed = {
+                'reason': 'dock_heading_pi_front',
+                'gt': None,
+                'odom': [round(self.odom_x, 3), round(self.odom_y, 3)],
+                'yaw': round(self.yaw, 3),
+                'test_only': True,
+            }
+            self.t_end = self.robot.getTime()
+            self.finished = True
+            self.report = self.build_report(None)
+            self.follower = None
+            self.phase = 'done'
+            return
+        self._uturn_meta = meta
+        self._uturn_y0 = self.odom_y
+        self._shift_y = 0.0
+        self._uturn_t0 = self.robot.getTime()
+        self.follower = PathFollower(path, v=0.10, k_stanley=1.4)
+        self.phase = 'dock_path'
+        self._manoeuvre = True
+        print(
+            "MISSION trajet d'accostage : kind=%s r=%.2f, x∈[%.2f,%.2f], "
+            "y∈[%.2f,%.2f], %d pts, fin (%.2f,%.2f)."
+            % (
+                meta['kind'], meta['radius'], meta['x_min'], meta['x_max'],
+                meta['y_min'], meta['y_max'], meta['n'], meta['x_end'], meta['y_end'],
             ),
             flush=True,
         )
