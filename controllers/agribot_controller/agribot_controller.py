@@ -627,6 +627,16 @@ def run_robot():
         enc.enable(time_step)
         wheel_sensors[enc_name] = enc
 
+    row_ds = {}
+    for ds_name in ('row_ds_left', 'row_ds_right', 'row_ds_fl', 'row_ds_fr'):
+        ds = robot.getDevice(ds_name)
+        if ds is None:
+            if mission_mode:
+                print("Capteur de distance introuvable : %s" % ds_name, flush=True)
+            continue
+        ds.enable(time_step)
+        row_ds[ds_name] = ds
+
     keyboard = robot.getKeyboard()
     keyboard.enable(time_step)
 
@@ -712,7 +722,8 @@ def run_robot():
         mission = mission_mod.Mission(robot, weeds, out_dir, cruise=CRUISE, dt=dt)
         mission.print_plan()
         print("Mission parcelle activée (AGRIBOT_MISSION=1). Guidage lidar+IMU+odom, GPS en journal seulement.", flush=True)
-        if os.environ.get('AGRIBOT_MISSION_DEBUG') == 'uturn':
+        debug = os.environ.get('AGRIBOT_MISSION_DEBUG', '')
+        if debug == 'uturn':
             # Saut au bout de l'allée A pour itérer les demi-tours sans 13 arrachages.
             node = robot.getSelf()
             node.getField('translation').setSFVec3f([3.50, 0.0, 0.114])
@@ -730,6 +741,42 @@ def run_robot():
             mission.phase = 'alley'
             mission.pass_i = 0
             print("MISSION DEBUG uturn : départ x=3.50, passage A déjà « traité ».", flush=True)
+        elif debug == 'rear':
+            # Enchaînement des manœuvres sans arrachage (toutes les adventices déjà « traitées »).
+            node = robot.getSelf()
+            node.getField('translation').setSFVec3f([3.50, 0.0, 0.114])
+            node.getField('rotation').setSFRotation([0.0, 0.0, 1.0, 0.0])
+            node.resetPhysics()
+            for weed in weeds:
+                weed['skip'] = True
+                if weed not in parked:
+                    parked.append(weed)
+            mission.odom_x = 3.50
+            mission.odom_y = 0.0
+            mission.yaw = 0.0
+            mission.phase = 'alley'
+            mission.pass_i = 0
+            print("MISSION DEBUG rear : départ x=3.50, tous les passages déjà « vides » — test des manœuvres seulement.", flush=True)
+        elif debug == 'radius':
+            node = robot.getSelf()
+            node.getField('translation').setSFVec3f([4.20, 0.0, 0.114])
+            node.getField('rotation').setSFRotation([0.0, 0.0, 1.0, 0.0])
+            node.resetPhysics()
+            mission.odom_x = 4.20
+            mission.odom_y = 0.0
+            mission.yaw = 0.0
+            mission.phase = 'calib_radius'
+            print("MISSION DEBUG radius : départ x=4.20, calibration d'arc.", flush=True)
+        elif debug == 'ds':
+            node = robot.getSelf()
+            node.getField('translation').setSFVec3f([0.0, 0.0, 0.114])
+            node.getField('rotation').setSFRotation([0.0, 0.0, 1.0, 0.0])
+            node.resetPhysics()
+            mission.odom_x = 0.0
+            mission.odom_y = 0.0
+            mission.yaw = 0.0
+            mission.phase = 'calib_ds'
+            print("MISSION DEBUG ds : au milieu de l'allée A, cap +X.", flush=True)
     try:
         robot.getSelf().enableContactPointsTracking(time_step, True)
     except Exception as exc:
@@ -1103,11 +1150,11 @@ def run_robot():
             except Exception:
                 image = None
         if mission is not None:
-            mission.update_sensors(dt, wheel_sensors, imu, lidar, pose)
+            mission.update_sensors(dt, wheel_sensors, imu, lidar, pose, row_ds=row_ds)
             mission.watch_contacts(robot, pose, state)
             # Stills mission : virage en fourrière, accostage.
             if capture_dir:
-                if mission.phase in ('uturn', 'uturn_1', 'uturn_shift', 'uturn_2') and 'still_virage.png' not in stills_done:
+                if mission.phase in ('uturn', 'lane_change', 'reverse_to_rear') and 'still_virage.png' not in stills_done:
                     update_capture(pose, force_still='still_virage.png')
                 if mission.phase in ('dock_align', 'dock_spin', 'done') and 'still_dock.png' not in stills_done:
                     update_capture(pose, force_still='still_dock.png')
@@ -1374,6 +1421,13 @@ def run_robot():
                     if state == 'grip':
                         carried = target
                         attach_to_tip()
+                        if mission is not None and target is not None:
+                            try:
+                                wname = target['node'].getField('name').getSFString()
+                            except Exception:
+                                wname = None
+                            if wname:
+                                mission.snap_from_pick(wname, grasp_x=GRASP_X)
                     if state == 'open':
                         detach_and_drop(pose)
                         drop_wait = 0

@@ -116,6 +116,59 @@ PROTO Agribot [
         translation 0.17 0 0.20
         name "imu"
       }
+      # Distances latérales (type generic, raycast CPU) : voient les tiges CornPlantV8
+      # même sans rendu. −Z capteur à 45° vers l'avant-gauche / avant-droit, pour
+      # recaler l'y dès le pré-alignement (dernier plant à |x|=3,0 m).
+      # Latéral : recalage en allée. Avant-latéral 65° : échos des derniers plants
+      # dès le pré-alignement (|x|≈3,5–3,8 m, plants à |x|=3,0 m).
+      DistanceSensor {
+        translation 0 0.28 0.42
+        rotation 1 0 0 1.570796
+        name "row_ds_left"
+        type "generic"
+        numberOfRays 5
+        aperture 0.25
+        lookupTable [
+          0.05 0.05 0
+          1.80 1.80 0
+        ]
+      }
+      DistanceSensor {
+        translation 0 -0.28 0.42
+        rotation 1 0 0 -1.570796
+        name "row_ds_right"
+        type "generic"
+        numberOfRays 5
+        aperture 0.25
+        lookupTable [
+          0.05 0.05 0
+          1.80 1.80 0
+        ]
+      }
+      DistanceSensor {
+        translation 0.22 0.22 0.42
+        rotation 0.742942 -0.473306 -0.473306 1.863656
+        name "row_ds_fl"
+        type "generic"
+        numberOfRays 5
+        aperture 0.30
+        lookupTable [
+          0.05 0.05 0
+          2.00 2.00 0
+        ]
+      }
+      DistanceSensor {
+        translation 0.22 -0.22 0.42
+        rotation 0.410726 -0.644711 -0.644711 2.362155
+        name "row_ds_fr"
+        type "generic"
+        numberOfRays 5
+        aperture 0.30
+        lookupTable [
+          0.05 0.05 0
+          2.00 2.00 0
+        ]
+      }
       # Bras v9b. Pas de boîte de collision sur le bras (comme en v7) : au repos la pince
       # est dans le bac. Couples : DS3235 35 kg·cm = 3.43 N·m, RDS5160 60 kg·cm = 5.88 N·m.
       HingeJoint {

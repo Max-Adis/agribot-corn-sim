@@ -27,6 +27,10 @@ Pose { translation 0 0 0.655 rotation 0 0 1 2.750 children [ Pose { rotation 0 1
 Pose { translation 0 0 0.375 rotation 0 0 1 0 children [ Shape { appearance PBRAppearance { baseColor IS stalkColor roughness 0.7 metalness 0 } geometry Cylinder { height 0.75 radius 0.013 subdivision 8 } } ] }
 Pose { translation 0 0 0.765 rotation 0 0 1 0 children [ Shape { appearance USE LEAF geometry Cone { bottomRadius 0.010 height 0.06 subdivision 6 } } ] }
     ]
-    boundingObject Pose { translation 0 0 0.375 children [ Cylinder { height 0.75 radius 0.013 } ] }
+    # Volume de détection (capteurs generic / lidar) : plus large que la tige visible
+    # (r=13 mm trop fine, les rayons passaient à côté). Pas de Physics : pas d'effet
+    # sur le contact roue/sol ni sur l'apparence. Boîte 8×8 cm, toujours à 18 cm
+    # des faces extérieures des roues en allée centrée (marge 80 mm inchangée).
+    boundingObject Pose { translation 0 0 0.375 children [ Box { size 0.08 0.08 0.75 } ] }
   }
 }

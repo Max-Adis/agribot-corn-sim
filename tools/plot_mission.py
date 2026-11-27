@@ -64,7 +64,11 @@ def load_weeds(world_path):
         r'Weed\w+\s*\{\s*translation\s+([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)[^}]*name\s+"([^"]+)"',
         text,
     ):
-        weeds.append((m.group(4), float(m.group(1)), float(m.group(2))))
+        name = m.group(4)
+        # La benne s'appelle weed_disposal_bin et matchait Weed\w+ — ce n'est pas une adventice.
+        if not name.startswith('weed_') or 'disposal' in name:
+            continue
+        weeds.append((name, float(m.group(1)), float(m.group(2))))
     plants = []
     for m in re.finditer(
         r'CornPlant\s*\{\s*translation\s+([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)',
