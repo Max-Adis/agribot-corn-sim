@@ -28,10 +28,21 @@ def pick_profile(model, platform=None):
     return "ps4_windows"
 
 
+def _joystick_model(joystick):
+    """Webots R2025a expose `model` (propriété) ; anciennes versions : getModel()."""
+    getter = getattr(joystick, "getModel", None)
+    if callable(getter):
+        return getter() or ""
+    try:
+        return getattr(joystick, "model", "") or ""
+    except Exception:
+        return ""
+
+
 class GamepadReader:
     def __init__(self, joystick, profile=None, debug=None):
         self.joystick = joystick
-        self.model = joystick.getModel() if joystick.isConnected() else ""
+        self.model = _joystick_model(joystick) if joystick.isConnected() else ""
         self.profile_name = profile or getattr(joystick, 'profile_name', None) or pick_profile(self.model)
         self.profile = cfg.PROFILES[self.profile_name]
         self.debug = cfg.DEBUG if debug is None else debug

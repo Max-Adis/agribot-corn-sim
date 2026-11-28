@@ -1211,9 +1211,13 @@ def run_robot():
         keys = pressed_keys(keyboard)
         if not pad_checked:
             pad_checked = True
-            if joystick.isConnected():
-                pad_reader = GamepadReader(joystick, debug=pad_debug)
-            print(GamepadReader(joystick, debug=pad_debug).describe() if pad_reader is None else pad_reader.describe(), flush=True)
+            try:
+                if joystick.isConnected():
+                    pad_reader = GamepadReader(joystick, debug=pad_debug)
+                print(GamepadReader(joystick, debug=pad_debug).describe() if pad_reader is None else pad_reader.describe(), flush=True)
+            except Exception as exc:  # la manette ne doit jamais bloquer le clavier
+                pad_reader = None
+                print(f"Manette ignorée ({exc}) : clavier seul.", flush=True)
             if pad_reader is not None:
                 print("Manette : L1 roues/bras, R1 maintenu = homme mort, Rond = arrêt d'urgence "
                       "(réarmer : PS ou Share), Triangle = pose repos (bras) / attente (roues).", flush=True)
